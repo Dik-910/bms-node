@@ -1,8 +1,12 @@
 # 协议栈来源
 
-`src/can/`、`src/net/`、`src/uds/`、`src/app/node_health.*` 来自
-[can-node](https://github.com/Dik-910/can-node) 的 **af084b2**，
-未做修改，便于与本仓库的 BMS 业务层解耦。
+`src/can/`、`src/net/`、`src/uds/`、`src/nvm/`、`src/util/crc32.*`、
+`src/app/node_health.*` 来自 [can-node](https://github.com/Dik-910/can-node)
+的 **d41421a**，未做修改，便于与本仓库的 BMS 业务层解耦。
+
+参数区（`src/nvm/`）也是同步过来的：双页交替、掉电回退、CRC 校验这些行为
+只有在同一份实现上才谈得上一致。本仓库自己的部分只有 `src/app/bms_persist.*`
+——它决定存什么，不决定怎么存。
 
 ## 为什么不抽成公共库
 

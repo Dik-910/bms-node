@@ -73,4 +73,32 @@ int32_t bms_soc_get(const bms_soc_t *s);
  */
 int32_t bms_ocv_lookup(uint32_t cell_mv);
 
+/*
+ * 跨复位保存的状态。
+ *
+ * 存「基准点 + 自基准点以来的电荷」而不是直接存 SOC：
+ * SOC 由这两者算出，只存结果会丢掉锚点，下次上电等于重新开始积分，
+ * 而基准点若没同步保存，累计误差就再也清不掉了。
+ *
+ * 字段顺序是持久化格式的一部分，改动要同步递增 bms_persist 的版本号。
+ */
+typedef struct
+{
+    int32_t  soc0_permille;
+    int64_t  charge_ma_ms;
+    uint32_t corrections;
+} bms_soc_state_t;
+
+/* 导出当前状态。s 或 out 为空返回 -1 */
+int bms_soc_export(const bms_soc_t *s, bms_soc_state_t *out);
+
+/*
+ * 用保存的状态覆盖当前估计。
+ *
+ * soc0 超出 0–1000 时拒绝并返回 -1，s 保持原样 ——
+ * 存储坏了就让 SOC 从默认基准重新开始，而不是带着一个不可能的锚点继续跑。
+ * q_mah / cells / cfg 属于配置，不由这里恢复。
+ */
+int bms_soc_import(bms_soc_t *s, const bms_soc_state_t *in);
+
 #endif

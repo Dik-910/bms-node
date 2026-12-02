@@ -5,14 +5,14 @@ CC      ?= gcc
 # 新增目录也只需要改 INC 一处。
 CFLAGS  ?= -std=c99 -Wall -Wextra
 INC     := -I. -Isrc/bms -Isrc/afe -Isrc/can -Isrc/can/generated \
-           -Isrc/net -Isrc/uds -Isrc/app
+           -Isrc/net -Isrc/uds -Isrc/app -Isrc/nvm -Isrc/util
 
 .PHONY: all test clean
 
 all: node test
 
 BMS_TESTS := test/bms_filter_test test/bms_soc_test test/bms_protect_test \
-             test/bms_dtc_test test/afe_test
+             test/bms_dtc_test test/afe_test test/bms_persist_test
 
 # test 也依赖 node：协议栈编译不过时必须在这里就失败，
 # 否则单测只测 bms 几个模块，协议栈的编译错误会一路漏到 CI 的 make node。
@@ -36,14 +36,22 @@ test/bms_dtc_test: test/bms_dtc_test.c src/bms/bms_dtc.c src/uds/dtc.c
 test/afe_test: test/afe_test.c src/afe/afe_bq769.c src/afe/afe_sim.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
 
+# 持久化测试要用真的参数区实现（文件模拟 Flash）和真故障存储器
+test/bms_persist_test: test/bms_persist_test.c src/app/bms_persist.c \
+                       src/bms/bms_soc.c src/bms/bms_dtc.c src/uds/dtc.c \
+                       src/nvm/nvm_store.c src/nvm/nvm_file.c src/util/crc32.c
+	$(CC) $(CFLAGS) $(INC) $^ -o $@
+
 clean:
 	$(RM) $(BMS_TESTS) node
 
 # ---- 节点可执行文件 ----
 STACK_SRC := src/can/can_driver.c src/can/can_driver_socketcan.c \
              src/can/generated/can_matrix.c src/net/isotp.c src/uds/uds.c \
-             src/uds/dtc.c
+             src/uds/dtc.c src/util/crc32.c
 
-node: src/app/bms_node.c src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_protect.c \
-      src/bms/bms_dtc.c src/afe/afe_bq769.c $(STACK_SRC)
+node: src/app/bms_node.c src/app/bms_persist.c \
+      src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_protect.c \
+      src/bms/bms_dtc.c src/afe/afe_bq769.c \
+      src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
 	$(CC) $(CFLAGS) $(INC) $^ -o $@

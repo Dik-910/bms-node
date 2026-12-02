@@ -189,3 +189,37 @@ int32_t bms_soc_get(const bms_soc_t *s)
 
     return soc_compute(s);
 }
+
+int bms_soc_export(const bms_soc_t *s, bms_soc_state_t *out)
+{
+    if (s == 0 || out == 0)
+        return -1;
+
+    out->soc0_permille = s->soc0_permille;
+    out->charge_ma_ms  = s->charge_ma_ms;
+    out->corrections   = s->corrections;
+
+    return 0;
+}
+
+int bms_soc_import(bms_soc_t *s, const bms_soc_state_t *in)
+{
+    if (s == 0 || in == 0)
+        return -1;
+
+    if (in->soc0_permille < 0 || in->soc0_permille > BMS_SOC_MAX_PERMILLE)
+        return -1;
+
+    s->soc0_permille = in->soc0_permille;
+    s->charge_ma_ms  = in->charge_ma_ms;
+    s->corrections   = in->corrections;
+
+    /*
+     * 静置计时与「距上次修正」不恢复：
+     * 断电期间电池是静置还是被人搬动过，这里无从得知。
+     * rest_ms 保持 bms_soc_init 给的 0，等下一次真正的静置；
+     * since_fix_ms 保持 init 给的 min_interval，上电时若确实静置够久，
+     * 这一次 OCV 修正是可信的，也是拿到基准的最好时机。
+     */
+    return 0;
+}

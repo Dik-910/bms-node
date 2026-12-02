@@ -24,6 +24,7 @@
 
 #include "bms_dtc.h"
 #include "bms_filter.h"
+#include "bms_persist.h"
 #include "bms_protect.h"
 #include "bms_soc.h"
 #include "bms_types.h"
@@ -33,6 +34,8 @@
 #include "can_matrix.h"
 #include "dtc.h"
 #include "isotp.h"
+#include "nvm_file.h"
+#include "nvm_store.h"
 #include "uds.h"
 
 #define ID_PACK_DATA   0x200
@@ -60,6 +63,17 @@ static const uint8_t g_vin[17] = "LSVBM1234567890A";
 
 /* 故障存储器。放在文件作用域而不是 uds_server_t 里：它要跨复位保持 */
 static dtc_store_t g_dtcs;
+
+/*
+ * 参数区。用文件模拟 Flash，与 can-node 的 nvm_file 同源：
+ * 掉电回退、双页交替这些行为才有地方验证。板子上换成扇区读写即可。
+ */
+#define NVM_SIZE 4096u
+
+static nvm_file_ctx_t g_nvm_file;
+static nvm_store_t    g_nvm;
+static bms_persist_t  g_persist;
+static int            g_persist_ok;   /* 参数区可用时才定期落盘 */
 
 /*
  * 快照内容：包压 4 + 电流 4 + 温度 2 + SOC 2 + 保护状态 1 = 13 字节。
@@ -279,6 +293,25 @@ static int write_ov_threshold(const uint8_t *in, uint8_t len)
     if (v < 40000 || v > 50000)
         return -1;
 
+    /*
+     * 先落盘再改运行态。写成功了而存储没跟上，重启后阈值会悄悄回退 ——
+     * 这种「改过但没生效」比直接拒绝更难排查，所以存不下就整笔拒绝。
+     */
+    if (g_persist_ok)
+    {
+        uint32_t old = g_persist.params.ov_mv;
+
+        g_persist.params.ov_mv = v;
+
+        if (bms_persist_save_now(&g_persist, (uint32_t)now_ms()) <= 0)
+        {
+            g_persist.params.ov_mv = old;
+            printf("[bms] OV threshold rejected: cannot persist\n");
+            fflush(stdout);
+            return -1;
+        }
+    }
+
     g_ov_prot_mv = v;
     g_prot.cfg.ov_prot_mv = v;
 
@@ -336,8 +369,10 @@ int main(int argc, char **argv)
     bms_soc_cfg_t scfg;
     uint8_t req[64], resp[64];
     const char *ifname = "vcan0";
+    const char *nvm_path = "bms_params.bin";
     int seconds = 30;
-    uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0;
+    int reset_nvm = 0;
+    uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0, last_flush = 0;
     int last_state = -1;
 
     for (int i = 1; i < argc; i++)
@@ -346,6 +381,10 @@ int main(int argc, char **argv)
             seconds = atoi(argv[++i]);
         else if (strcmp(argv[i], "--if") == 0 && i + 1 < argc)
             ifname = argv[++i];
+        else if (strcmp(argv[i], "--nvm") == 0 && i + 1 < argc)
+            nvm_path = argv[++i];
+        else if (strcmp(argv[i], "--reset-nvm") == 0)
+            reset_nvm = 1;
     }
 
     signal(SIGINT, on_signal);
@@ -380,11 +419,10 @@ int main(int argc, char **argv)
         dtc_set_snapshot_provider(&g_dtcs, snapshot_provider);
 
         /*
-         * 上电即进入一个新的操作循环。
-         * 老化按「循环」计，不推进循环的话 confirmed 故障永远清不掉 ——
-         * 这一条在 dtc.h 里写了，但很容易漏。
+         * 这里不推进操作循环。推进必须发生在「从参数区恢复之后」——
+         * 恢复会把 cycle 覆盖成存储里的值，先推进再恢复等于把刚加的一次抹掉。
+         * 顺序收在 bms_persist_boot 里，没有参数区时由下面那条分支补上。
          */
-        dtc_operation_cycle(&g_dtcs);
     }
 
     memset(&ucfg, 0, sizeof(ucfg));
@@ -409,13 +447,70 @@ int main(int argc, char **argv)
     scfg.rest_time_ms = 2000;
     scfg.min_interval_ms = 8000;
 
-    /* 故意从 80% 开始，让 OCV 修正的效果看得见 */
+    /*
+     * 默认从 80% 起算。有参数区时下面的 bms_persist_boot 会用上次的锚点覆盖它，
+     * 所以这个值只在首次上电（或参数区损坏）时生效。
+     */
     bms_soc_init(&g_soc, &scfg, BMS_DEFAULT_Q_MAH, BMS_DEFAULT_CELLS, 800);
+
+    /* ---- 参数区：恢复 SOC 锚点、标定参数与故障历史 ---- */
+    {
+        bms_persist_params_t pdef;
+        int restored = 0;
+
+        pdef.ov_mv = g_ov_prot_mv;
+
+        if (nvm_file_open(&g_nvm_file, nvm_path, NVM_SIZE) != 0)
+        {
+            printf("[bms] nvm: cannot open %s, state will not persist\n", nvm_path);
+        }
+        else if (bms_persist_boot(&g_persist, &g_nvm, nvm_file_dev(&g_nvm_file),
+                                  reset_nvm, &g_dtcs, &g_soc, &pdef,
+                                  (uint32_t)now_ms()) == 0)
+        {
+            restored = 1;
+        }
+        else
+        {
+            printf("[bms] nvm: boot failed, running with defaults\n");
+            nvm_file_close(&g_nvm_file);
+        }
+
+        if (restored)
+        {
+            g_persist_ok = 1;
+
+            /*
+             * 恢复出来的阈值必须真正作用到保护状态机。
+             * 只把它存在结构体里等于没恢复 —— 表现为「写进去、重启后读得对，
+             * 但保护还在用旧的默认值」。
+             */
+            if (g_persist.params.ov_mv >= 40000u && g_persist.params.ov_mv <= 50000u)
+            {
+                g_ov_prot_mv = g_persist.params.ov_mv;
+                g_prot.cfg.ov_prot_mv = g_ov_prot_mv;
+            }
+
+            printf("[bms] nvm: %s, soc0=%d permille, cycle=%u, ov=%u mV\n",
+                   g_persist.loaded ? "restored" : "fresh area",
+                   (int)g_soc.soc0_permille, (unsigned)g_dtcs.cycle,
+                   (unsigned)g_ov_prot_mv);
+        }
+        else
+        {
+            /*
+             * 没有参数区也要推进操作循环：老化按循环计，
+             * 不推进的话 confirmed 故障永远清不掉。
+             */
+            dtc_operation_cycle(&g_dtcs);
+        }
+    }
 
     t0 = now_ms();
     last_sample = t0;
     last_tx = t0;
     last_log = t0;
+    last_flush = t0;
 
     printf("[bms] listening on %s, req=0x%03X rsp=0x%03X, %d s\n",
            ifname, ID_REQUEST, ID_RESPONSE, seconds);
@@ -534,7 +629,27 @@ int main(int argc, char **argv)
             last_tick = t;
         }
 
+        /*
+         * 参数区落盘。每秒问一次，真正写不写由 bms_persist 判断：
+         * 状态没变不写，变了也要过最小间隔 —— 直接每轮写会把 Flash 写穿。
+         */
+        if (g_persist_ok && now - last_flush >= 1000u)
+        {
+            bms_persist_flush(&g_persist, (uint32_t)now);
+            last_flush = now;
+        }
+
         usleep(2000);
+    }
+
+    if (g_persist_ok)
+    {
+        int n = bms_persist_save_now(&g_persist, (uint32_t)now_ms());
+
+        printf("[bms] nvm: %s, %u writes total\n",
+               (n > 0) ? "state saved" : "save failed",
+               (unsigned)g_persist.writes);
+        nvm_file_close(&g_nvm_file);
     }
 
     printf("\n[bms] stopping\n");

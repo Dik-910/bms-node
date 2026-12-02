@@ -63,3 +63,21 @@ jobs:
           # 必须看到 0x200 且 DLC=8
           grep -qE "200 +\[8\]" /tmp/can.log
           echo "can uplink verified"
+
+      # 参数区：第一次上电写默认值，第二次必须恢复出上一轮的锚点与循环号
+      - name: Persistence across restart
+        run: |
+          ./node --if vcan0 --seconds 6 --nvm /tmp/bms_nvm.bin > /tmp/bms_a.log 2>&1 || true
+          if grep -q "nvm: restored" /tmp/bms_a.log; then
+            echo "first boot must not restore anything"
+            cat /tmp/bms_a.log
+            exit 1
+          fi
+
+          ./node --if vcan0 --seconds 6 --nvm /tmp/bms_nvm.bin > /tmp/bms_b.log 2>&1 || true
+          grep "nvm:" /tmp/bms_b.log || true
+
+          grep -q "nvm: restored soc0=" /tmp/bms_b.log
+          # 循环号必须接着上一轮往下走，而不是回到 1
+          grep -qE "cycle=[2-9]" /tmp/bms_b.log
+          echo "persistence verified"
