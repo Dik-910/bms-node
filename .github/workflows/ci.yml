@@ -27,7 +27,7 @@ jobs:
       - name: Strict rebuild (-Werror)
         run: |
           make clean
-          make CFLAGS="-std=c99 -Wall -Wextra -Werror -I. -Isrc/bms -Isrc/can -Isrc/can/generated -Isrc/net -Isrc/uds -Isrc/app"
+          make CFLAGS="-std=c99 -Wall -Wextra -Werror"
 
       # 真实跑一遍完整生命周期，检查状态迁移是否按设计走
       - name: Run node on vcan
