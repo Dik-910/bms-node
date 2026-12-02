@@ -47,7 +47,9 @@ typedef struct
 
 /* 寄存器地址（BQ76920/30/40 通用，只列本驱动用到的） */
 #define BQ_REG_SYS_STAT   0x00
-#define BQ_REG_CELLBAL1   0x01
+#define BQ_REG_CELLBAL1   0x01   /* 第 1–5 节 */
+#define BQ_REG_CELLBAL2   0x02   /* 第 6–10 节，10 串以上才有 */
+#define BQ_REG_CELLBAL3   0x03   /* 第 11–15 节，15 串才有 */
 #define BQ_REG_SYS_CTRL1  0x04
 #define BQ_REG_SYS_CTRL2  0x05
 #define BQ_REG_PROTECT1   0x06
@@ -93,6 +95,7 @@ typedef struct
 
     uint8_t    status;        /* 最近一次读到的 SYS_STAT */
     uint8_t    ctrl2;         /* 影子寄存器，改位时不用先读 */
+    uint16_t   balance;       /* 当前均衡掩码，bit i = 第 i+1 节 */
 
     uint32_t   reads;
     uint32_t   crc_errors;

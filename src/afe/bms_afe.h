@@ -63,6 +63,14 @@ typedef struct
     int (*set_fet)(void *ctx, int chg_on, int dsg_on);
     int (*read_faults)(void *ctx, uint16_t *bits);
     int (*clear_faults)(void *ctx);
+
+    /*
+     * 被动均衡开关。bit i 对应第 i+1 节（从 0 数）。
+     *
+     * BQ769x0 的相邻两节不能同时均衡 —— 它们共用采样引脚，
+     * 同时导通会把两节短接。实现必须拒绝相邻位，而不是信任调用方。
+     */
+    int (*set_balance)(void *ctx, uint16_t mask);
 } bms_afe_ops_t;
 
 typedef struct
@@ -76,5 +84,6 @@ int bms_afe_read(bms_afe_t *afe, bms_afe_sample_t *out);
 int bms_afe_set_fet(bms_afe_t *afe, int chg_on, int dsg_on);
 int bms_afe_read_faults(bms_afe_t *afe, uint16_t *bits);
 int bms_afe_clear_faults(bms_afe_t *afe);
+int bms_afe_set_balance(bms_afe_t *afe, uint16_t mask);
 
 #endif /* BMS_AFE_H */

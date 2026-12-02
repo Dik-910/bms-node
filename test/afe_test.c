@@ -439,6 +439,52 @@ static void test_trip(void)
           afe_bq769_ov_trip(&r.drv, 2000), 0x00);
 }
 
+static void test_balance(void)
+{
+    rig_t r;
+
+    printf("\nCell balancing registers\n");
+
+    rig_setup(&r, 13);
+
+    /* 第 1、3 节：bit0 与 bit2，不相邻 */
+    check(bms_afe_set_balance(&r.afe, 0x0005) == BMS_AFE_OK, "cells 1 and 3", 0, 0);
+    check(r.sim.regs[BQ_REG_CELLBAL1] == 0x05, "CELLBAL1 written",
+          r.sim.regs[BQ_REG_CELLBAL1], 0x05);
+    check(r.drv.balance == 0x0005, "shadow updated", r.drv.balance, 0x0005);
+
+    check(bms_afe_set_balance(&r.afe, 0) == BMS_AFE_OK, "all off", 0, 0);
+    check(r.sim.regs[BQ_REG_CELLBAL1] == 0x00, "CELLBAL1 cleared",
+          r.sim.regs[BQ_REG_CELLBAL1], 0x00);
+
+    /*
+     * 超过 5 节时分散到 CELLBAL1/2/3，每 5 节一个字节。
+     * 0x0842 = bit1 + bit6 + bit11，三个寄存器各得 0x02。
+     */
+    check(bms_afe_set_balance(&r.afe, 0x0842) == BMS_AFE_OK, "cells 2/7/12", 0, 0);
+    check(r.sim.regs[BQ_REG_CELLBAL1] == 0x02, "CELLBAL1 slice",
+          r.sim.regs[BQ_REG_CELLBAL1], 0x02);
+    check(r.sim.regs[BQ_REG_CELLBAL2] == 0x02, "CELLBAL2 slice",
+          r.sim.regs[BQ_REG_CELLBAL2], 0x02);
+    check(r.sim.regs[BQ_REG_CELLBAL3] == 0x02, "CELLBAL3 slice",
+          r.sim.regs[BQ_REG_CELLBAL3], 0x02);
+
+    /*
+     * 相邻两节必须被拒：BQ769x0 的相邻单体共用采样引脚，
+     * 同时导通等于把两节短接。这条不能靠调用方自觉。
+     */
+    check(bms_afe_set_balance(&r.afe, 0x0003) == BMS_AFE_E_ARG,
+          "adjacent cells rejected", BMS_AFE_E_ARG, BMS_AFE_E_ARG);
+
+    /* 掩码不能越过实际串数：13 节只允许 bit0..12 */
+    check(bms_afe_set_balance(&r.afe, 0x2000) == BMS_AFE_E_ARG,
+          "bit beyond the pack rejected", BMS_AFE_E_ARG, BMS_AFE_E_ARG);
+
+    /* 被拒的写入不能留下副作用 */
+    check(r.drv.balance == 0x0842, "shadow unchanged after reject",
+          r.drv.balance, 0x0842);
+}
+
 int main(void)
 {
     printf("=== afe_test ===\n");
@@ -454,6 +500,7 @@ int main(void)
     test_temp();
     test_fet();
     test_faults();
+    test_balance();
     test_crc_error();
     test_power_off();
     test_trip();

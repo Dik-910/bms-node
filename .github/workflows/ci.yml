@@ -76,6 +76,10 @@ jobs:
           grep -q "state 1 -> 2" /tmp/bms_afe.log
           grep -q "state 2 -> 3" /tmp/bms_afe.log
           grep -q "state 3 -> 0" /tmp/bms_afe.log
+          # 第 4 节被刻意做低了 42 mV，均衡必须选中它（bit3）
+          grep -q "bal=0x0008" /tmp/bms_afe.log
+          # 保护动作期间必须关掉均衡
+          grep -qE "prot=2 .*bal=0x0000" /tmp/bms_afe.log
           echo "afe source verified"
 
       # 参数区：第一次上电写默认值，第二次必须恢复出上一轮的锚点与循环号

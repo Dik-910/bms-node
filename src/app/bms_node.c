@@ -25,6 +25,7 @@
 #include "afe_bq769.h"
 #include "afe_sim.h"
 #include "bms_afe.h"
+#include "bms_balance.h"
 #include "bms_dtc.h"
 #include "bms_filter.h"
 #include "bms_persist.h"
@@ -63,6 +64,12 @@ static bms_chan_t g_ch_mv, g_ch_ma, g_ch_tc;
 /* AFE 模式下的单体极值。0 表示没有单节数据（场景源只有包级量） */
 static uint16_t g_cell_min;
 static uint16_t g_cell_max;
+
+/* 最近一次采到的各节电压，均衡策略的输入 */
+static uint16_t g_cell_mv[BMS_AFE_MAX_CELLS];
+static uint8_t  g_cells;
+
+static bms_balance_t g_bal;
 
 static const uint8_t g_vin[17] = "LSVBM1234567890A";
 
@@ -269,6 +276,15 @@ static int read_cell_max(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x010C：均衡掩码，bit i = 第 i+1 节 */
+static int read_balance_mask(uint8_t *out, uint8_t *len)
+{
+    out[0] = (uint8_t)(g_bal.mask >> 8);
+    out[1] = (uint8_t)(g_bal.mask & 0xFF);
+    *len = 2;
+    return 0;
+}
+
 /* 0x0109：等效全循环 ×1000，4 字节大端。1000 表示 1.0 个循环 */
 static int read_efc(uint8_t *out, uint8_t *len)
 {
@@ -384,6 +400,7 @@ static const uds_did_entry_t g_dids[] =
     {0x0109, 0, 0, read_efc,         0, UDS_SESSION_DEFAULT, 0},
     {0x010A, 0, 0, read_cell_min,    0, UDS_SESSION_DEFAULT, 0},
     {0x010B, 0, 0, read_cell_max,    0, UDS_SESSION_DEFAULT, 0},
+    {0x010C, 0, 0, read_balance_mask, 0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
 };
@@ -465,8 +482,15 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
 
         for (i = 0; i < BMS_DEFAULT_CELLS; i++)
         {
-            /* ±2 mV 的不均衡，让最高与最低单体不是同一个数 */
+            /*
+             * ±2 mV 的固有偏差，外加第 4 节一个 42 mV 的偏差。
+             * 后者是刻意的：没有它，均衡逻辑在演示里永远不会动作，
+             * 也就没人能看出它到底通不通。
+             */
             int off = (i % 5) - 2;
+
+            if (i == 3)
+                off += 42;
             int mv = per + off;
 
             if (mv < 0)
@@ -485,8 +509,12 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
         s.current_ma = a.current_ma;
         s.temp_dc = a.temp_dc;
 
+        g_cells = a.cells;
+
         for (i = 0; i < (int)a.cells; i++)
         {
+            g_cell_mv[i] = a.cell_mv[i];
+
             if (g_cell_min == 0 || a.cell_mv[i] < g_cell_min)
                 g_cell_min = a.cell_mv[i];
             if (a.cell_mv[i] > g_cell_max)
@@ -516,6 +544,7 @@ int main(int argc, char **argv)
     int afe_mode = 0;
     source_t src;
     uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0, last_flush = 0;
+    uint64_t last_balance = 0;
     int last_state = -1;
 
     for (int i = 1; i < argc; i++)
@@ -598,6 +627,7 @@ int main(int argc, char **argv)
      */
     bms_soc_init(&g_soc, &scfg, BMS_DEFAULT_Q_MAH, BMS_DEFAULT_CELLS, 800);
     bms_soh_init(&g_soh, BMS_DEFAULT_Q_MAH);
+    bms_balance_init(&g_bal, 0);
 
     /* ---- 采样源 ---- */
     if (source_init(&src, afe_mode) != 0)
@@ -670,6 +700,7 @@ int main(int argc, char **argv)
     last_tx = t0;
     last_log = t0;
     last_flush = t0;
+    last_balance = t0;
 
     printf("[bms] listening on %s, req=0x%03X rsp=0x%03X, %d s\n",
            ifname, ID_REQUEST, ID_RESPONSE, seconds);
@@ -755,12 +786,12 @@ int main(int argc, char **argv)
         /* ---- 1s 打一次概要 ---- */
         if (now - last_log >= 1000)
         {
-            printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u\n",
+            printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X\n",
                    (unsigned long long)elapsed,
                    g_filt.pack_mv, g_filt.current_ma,
                    g_filt.temp_dc / 10, (g_filt.temp_dc < 0 ? -g_filt.temp_dc : g_filt.temp_dc) % 10,
                    bms_soc_get(&g_soc), g_prot.state, g_prot.faults,
-                   (unsigned)g_soc.corrections);
+                   (unsigned)g_soc.corrections, (unsigned)g_bal.mask);
             fflush(stdout);
             last_log = now;
         }
@@ -799,6 +830,34 @@ int main(int argc, char **argv)
 
             uds_tick(&srv, (uint32_t)(t - last_tick));
             last_tick = t;
+        }
+
+        /*
+         * 均衡决策，每秒一次。
+         *
+         * 只在保护状态正常时才动：保护动作期间端电压已经不可信，
+         * 而且主回路是断的，均衡没有意义。
+         * 场景源没有单节电压，g_cells 为 0，这里自然什么都不做。
+         */
+        if (now - last_balance >= 1000u)
+        {
+            uint32_t dtb = (uint32_t)(now - last_balance);
+            uint16_t m = 0;
+
+            if (bms_prot_state(&g_prot) == 0 && g_cells > 0)
+            {
+                m = bms_balance_step(&g_bal, g_cell_mv, g_cells,
+                                     g_filt.current_ma, g_filt.temp_dc, dtb);
+            }
+            else
+            {
+                bms_balance_off(&g_bal);
+            }
+
+            if (src.afe_mode)
+                (void)bms_afe_set_balance(&src.afe, m);
+
+            last_balance = now;
         }
 
         /*

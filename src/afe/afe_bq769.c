@@ -473,6 +473,50 @@ static int bq_clear_faults(void *ctx)
                                          BMS_AFE_F_ALERT));
 }
 
+/*
+ * 被动均衡。
+ *
+ * BQ769x0 的均衡是靠每节内部一个旁路电阻把多余电量放掉，开关在芯片里。
+ * 两个约束必须在这里拦住，不能指望调用方：
+ *
+ *   1. 相邻两节不能同时均衡 —— 它们共用采样引脚，同时导通等于把两节短接。
+ *   2. 掩码不能超出实际串数 —— 写高了在 5 串的片子上会落到保留位上。
+ *
+ * 掩码超过 5 节时分散在 CELLBAL1/2/3 三个寄存器，每 5 节一个字节。
+ */
+static int bq_set_balance(void *ctx, uint16_t mask)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    uint16_t limit;
+
+    if (d == 0 || !d->ready)
+        return BMS_AFE_E_ARG;
+
+    limit = (d->cells >= 16) ? 0xFFFFu : (uint16_t)((1u << d->cells) - 1u);
+
+    if ((mask & (uint16_t)~limit) != 0)
+        return BMS_AFE_E_ARG;
+
+    if ((mask & (uint16_t)(mask << 1)) != 0)
+        return BMS_AFE_E_ARG;
+
+    for (int i = 0; i < 3; i++)
+    {
+        uint8_t byte = (uint8_t)((mask >> (i * 5)) & 0x1Fu);
+        int rc;
+
+        if (i * 5 >= (int)d->cells)
+            break;
+
+        rc = afe_bq769_write_reg(d, (uint8_t)(BQ_REG_CELLBAL1 + i), byte);
+        if (rc != BMS_AFE_OK)
+            return rc;
+    }
+
+    d->balance = mask;
+    return BMS_AFE_OK;
+}
+
 static const bms_afe_ops_t g_bq769_ops =
 {
     bq_init,
@@ -480,6 +524,7 @@ static const bms_afe_ops_t g_bq769_ops =
     bq_set_fet,
     bq_read_faults,
     bq_clear_faults,
+    bq_set_balance,
 };
 
 const bms_afe_ops_t *afe_bq769_ops(void)
@@ -562,4 +607,12 @@ int bms_afe_clear_faults(bms_afe_t *afe)
         return BMS_AFE_E_ARG;
 
     return afe->ops->clear_faults(afe->ctx);
+}
+
+int bms_afe_set_balance(bms_afe_t *afe, uint16_t mask)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->set_balance == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->set_balance(afe->ctx, mask);
 }
