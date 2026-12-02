@@ -216,6 +216,37 @@ static void test_pack(void)
     check(diff(s.pack_mv, sum) <= 8, "pack equals sum of cells", s.pack_mv, sum);
 }
 
+static void test_pack_13s(void)
+{
+    rig_t r;
+    bms_afe_sample_t s;
+    uint32_t sum = 0;
+
+    printf("\nPack voltage on a 13-cell stack\n");
+
+    rig_setup(&r, 13);
+
+    for (int i = 0; i < 13; i++)
+    {
+        afe_sim_set_cell(&r.sim, (uint8_t)i, 3300);
+        sum += 3300;
+    }
+
+    check(bms_afe_read(&r.afe, &s) == BMS_AFE_OK, "read ok", 0, 0);
+    check(s.cells == 13, "thirteen cells reported", s.cells, 13);
+
+    /*
+     * 整包寄存器是 16 位。若按 14 位处理，42.9 V 会截到 16383，
+     * 读回来只有 25.3 V，上电就欠压保护。5 串的用例看不出这个错，
+     * 因为 16.5 V 对应的码刚好在 14 位范围内。
+     */
+    check(diff(s.pack_mv, sum) <= 10, "pack covers the whole stack",
+          s.pack_mv, sum);
+
+    /* 单节仍应是 14 位，13 串不会让单节路径溢出 */
+    check(diff(s.cell_mv[0], 3300) <= 2, "cell still 14-bit", s.cell_mv[0], 3300);
+}
+
 static void test_current(void)
 {
     rig_t r;
@@ -418,6 +449,7 @@ int main(void)
     test_factory_cal();
     test_cells();
     test_pack();
+    test_pack_13s();
     test_current();
     test_temp();
     test_fet();

@@ -392,7 +392,7 @@ SOC 是由「基准点 + 自基准点以来的电荷」算出来的。只存结�
 
 ```bash
 make                # 编译 node 与全部测试
-make test           # 273 项断言
+make test           # 277 项断言
 ./node --if vcan0   # 在 vcan0 上跑 30 秒完整生命周期
 ```
 
@@ -414,7 +414,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 业务层拿到的是 14 位量化后的值。它证明抽象层能插进主循环，但**仍不是真实硬件**——
 芯片行为来自寄存器模型，不是 I2C 上的实物。默认仍是 `scene`。
 
-`make test` 共 273 项：
+`make test` 共 277 项：
 
 | 套件 | 覆盖 |
 |---|---|
@@ -422,7 +422,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 | `bms_soc_test` | 39 项：积分精度、钳位、OCV 三个门槛、无修正时的漂移、低温容量与效率、温度突变不跳变、低温静置 |
 | `bms_protect_test` | 43 项：四条迁移路径、迟滞、双路、过流分方向、温度上下限、告警阻塞恢复 |
 | `bms_dtc_test` | 36 项：六个保护位逐个映射、无孤儿码、告警不入库、两循环确认、老化清除 |
-| `afe_test` | 60 项：CRC 标准向量、出厂校准读取、电压/整包/电流/温度换算、FET 位不误伤、CRC 错帧拒绝、器件无应答 |
+| `afe_test` | 64 项：CRC 标准向量、出厂校准读取、电压/整包/电流/温度换算、FET 位不误伤、CRC 错帧拒绝、器件无应答 |
 | `bms_persist_test` | 47 项：SOC/SOH/循环号跨复位、故障条目跨复位、版本不符/截断/越界整份拒绝、旧版本数据仍可读、写频率 |
 | `bms_soh_test` | 33 项：吞吐量与等效循环、容量学习、无锚点时学不到、离谱值拒绝、跨度不足忽略、平滑 |
 

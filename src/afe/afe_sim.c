@@ -48,6 +48,26 @@ static uint16_t clamp14(int32_t v)
     return (uint16_t)v;
 }
 
+/*
+ * 整包寄存器是 16 位，不是 14 位。
+ *
+ * 这一条容易搞错：单节与温度都是 14 位（高字节只有低 6 位有效），
+ * 但整包要覆盖 15 串 60 V —— 14 位配 4×gain≈1.5 mV/LSB 只能到 24.8 V，
+ * 5 串够用、10 串以上就不够了。按 16 位算，60 V 对应 39682，装得下。
+ *
+ * 按 14 位钳位时，13 串 42.9 V 会被截到 16383，读回来变成 25.3 V，
+ * 后果是上电立刻欠压保护 —— 而且只在接了多串包时才出现。
+ */
+static uint16_t clamp16(int32_t v)
+{
+    if (v < 0)
+        return 0;
+    if (v > 0xFFFF)
+        return 0xFFFF;
+
+    return (uint16_t)v;
+}
+
 /* 校准值一律从寄存器取 —— 与真芯片一致，不给第二个真相来源 */
 static int32_t sim_gain_uv(const afe_sim_t *s)
 {
@@ -82,10 +102,10 @@ static void sim_refresh(afe_sim_t *s)
         pack_mv += s->cell_mv[i];
     }
 
-    /* 整包寄存器存的是 1/4 值，偏移按串数累加 */
+    /* 整包寄存器存的是 1/4 值，偏移按串数累加；寄存器本身是 16 位 */
     adc = (pack_mv - (int32_t)s->cells * offset) * 1000 / (4 * gain);
     {
-        uint16_t code = clamp14(adc);
+        uint16_t code = clamp16(adc);
 
         s->regs[BQ_REG_BAT_HI]     = (uint8_t)(code >> 8);
         s->regs[BQ_REG_BAT_HI + 1] = (uint8_t)(code & 0xFFu);
