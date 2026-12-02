@@ -151,36 +151,87 @@ static int16_t ntc_mv_to_dc(int32_t mv)
     return g_ntc[NTC_POINTS - 1].dc;
 }
 
-uint8_t afe_bq769_mv_to_trip(const afe_bq769_t *d, uint16_t mv)
+/*
+ * 温度反推热敏电阻分压。给寄存器模型用 —— 没有它就没法把「设定 25℃」
+ * 变成看起来像真芯片采到的 TS1 电压。
+ * 超出表范围按端点饱和，与查询方向的处理保持一致。
+ */
+int32_t afe_bq769_temp_to_mv(int16_t dc)
+{
+    for (int i = 0; i < NTC_POINTS - 1; i++)
+    {
+        if (dc >= g_ntc[i].dc && dc <= g_ntc[i + 1].dc)
+        {
+            int32_t span_dc = (int32_t)g_ntc[i + 1].dc - g_ntc[i].dc;
+            int32_t span_mv = (int32_t)g_ntc[i].mv - g_ntc[i + 1].mv;
+
+            return (int32_t)g_ntc[i].mv - ((int32_t)dc - g_ntc[i].dc) * span_mv / span_dc;
+        }
+    }
+
+    if (dc < g_ntc[0].dc)
+        return g_ntc[0].mv;
+
+    return g_ntc[NTC_POINTS - 1].mv;
+}
+
+/*
+ * 把电压换成寄存器值。
+ *
+ * 先算完整 14 位码，再取中间 8 位（>> 4）。高 2 位是芯片固定的，
+ * 所以编码前要把结果钳进 [base, base | 0xFF0] —— 超出的电压压根表示不了，
+ * 静默截断会让保护点落在完全不相干的位置上。
+ */
+static uint8_t mv_to_trip(const afe_bq769_t *d, uint16_t mv, uint32_t base)
 {
     int32_t adc;
-    int32_t trip;
+    int32_t lo = (int32_t)(base & 0x3000u);          /* 高 2 位决定的下界 */
+    int32_t hi = (int32_t)((base & 0x3000u) | 0x0FF0u);
 
     if (d == 0 || d->gain_uv == 0)
         return 0;
 
     adc = ((int32_t)mv - d->offset_mv) * 1000 / (int32_t)d->gain_uv;
-    trip = adc >> 6;              /* 8 位阈值对应 14 位读数的高 8 位 */
 
-    if (trip < 0)
-        trip = 0;
-    if (trip > 255)
-        trip = 255;
+    if (adc < lo)
+        adc = lo;
+    if (adc > hi)
+        adc = hi;
 
-    return (uint8_t)trip;
+    return (uint8_t)((adc >> 4) & 0xFF);
 }
 
-uint16_t afe_bq769_trip_to_mv(const afe_bq769_t *d, uint8_t trip)
+static uint16_t trip_to_mv(const afe_bq769_t *d, uint8_t trip, uint32_t base)
 {
     int32_t adc;
 
     if (d == 0)
         return 0;
 
-    /* 取该档的中间值，往返换算的误差不超过半个 LSB */
-    adc = ((int32_t)trip << 6) + 32;
+    /* 高 2 位与低 4 位由芯片固定，只有中间 8 位来自寄存器 */
+    adc = (int32_t)(base | ((uint32_t)trip << 4));
 
     return (uint16_t)(adc * (int32_t)d->gain_uv / 1000 + d->offset_mv);
+}
+
+uint8_t afe_bq769_ov_trip(const afe_bq769_t *d, uint16_t mv)
+{
+    return mv_to_trip(d, mv, BQ_OV_TRIP_BASE);
+}
+
+uint8_t afe_bq769_uv_trip(const afe_bq769_t *d, uint16_t mv)
+{
+    return mv_to_trip(d, mv, BQ_UV_TRIP_BASE);
+}
+
+uint16_t afe_bq769_ov_mv(const afe_bq769_t *d, uint8_t trip)
+{
+    return trip_to_mv(d, trip, BQ_OV_TRIP_BASE);
+}
+
+uint16_t afe_bq769_uv_mv(const afe_bq769_t *d, uint8_t trip)
+{
+    return trip_to_mv(d, trip, BQ_UV_TRIP_BASE);
 }
 
 /* ---------------- 操作表实现 ---------------- */
@@ -251,10 +302,10 @@ static int bq_init(void *ctx)
     if (rc != BMS_AFE_OK)
         return rc;
 
-    rc = afe_bq769_write_reg(d, BQ_REG_OV_TRIP, afe_bq769_mv_to_trip(d, d->ov_mv));
+    rc = afe_bq769_write_reg(d, BQ_REG_OV_TRIP, afe_bq769_ov_trip(d, d->ov_mv));
     if (rc != BMS_AFE_OK)
         return rc;
-    rc = afe_bq769_write_reg(d, BQ_REG_UV_TRIP, afe_bq769_mv_to_trip(d, d->uv_mv));
+    rc = afe_bq769_write_reg(d, BQ_REG_UV_TRIP, afe_bq769_uv_trip(d, d->uv_mv));
     if (rc != BMS_AFE_OK)
         return rc;
 

@@ -56,6 +56,7 @@ STACK_SRC := src/can/can_driver.c src/can/can_driver_socketcan.c \
 
 node: src/app/bms_node.c src/app/bms_persist.c \
       src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_soh.c \
-      src/bms/bms_protect.c src/bms/bms_dtc.c src/afe/afe_bq769.c \
+      src/bms/bms_protect.c src/bms/bms_dtc.c \
+      src/afe/afe_bq769.c src/afe/afe_sim.c \
       src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
 	$(CC) $(CFLAGS) $(INC) $^ -o $@

@@ -117,13 +117,35 @@ int afe_bq769_write_reg(afe_bq769_t *d, uint8_t reg, uint8_t val);
 uint8_t afe_bq769_crc8(const uint8_t *data, uint8_t len);
 
 /*
- * 保护阈值的寄存器换算。
+ * 保护阈值的寄存器编码（TI SLUSBK2 第 7.5 节，Table 7-12 / 7-13）。
  *
- * OV_TRIP / UV_TRIP 是 8 位，拿出来和 14 位 ADC 读数的**最高 8 位**比较，
- * 所以 1 LSB = 64 × gain ≈ 24 mV，量程 0–6.17 V。这个量程是必须的：
- * 若按低 4 位对齐，满量程只有 1.5 V，连 4.25 V 的阈值都填不进去。
+ * OV_TRIP / UV_TRIP 存的不是完整的 14 位码，而是它的**中间 8 位**，
+ * 高 2 位与低 4 位由芯片固定：
+ *
+ *   OV_TRIP:  10 | OV_T[7:0] | 1000      → 基址 0x2008，步进 16
+ *   UV_TRIP:  01 | UV_T[7:0] | 0000      → 基址 0x1000，步进 16
+ *
+ * 所以换算要写成 `(adc14 >> 4) & 0xFF`，而不是取最高 8 位。
+ * 可编码区间是基址 + 0x0FFF：
+ *
+ *   OV: 0x2000–0x2FFF → 约 3141–4689 mV
+ *   UV: 0x1000–0x1FFF → 约 0–3140 mV
+ *
+ * 步进 16 个 ADC 单位 ≈ 6 mV，往返误差不超过半个步进（3 mV）。
  */
-uint8_t afe_bq769_mv_to_trip(const afe_bq769_t *d, uint16_t mv);
-uint16_t afe_bq769_trip_to_mv(const afe_bq769_t *d, uint8_t trip);
+#define BQ_OV_TRIP_BASE 0x2008u
+#define BQ_UV_TRIP_BASE 0x1000u
+
+uint8_t afe_bq769_ov_trip(const afe_bq769_t *d, uint16_t mv);
+uint8_t afe_bq769_uv_trip(const afe_bq769_t *d, uint16_t mv);
+uint16_t afe_bq769_ov_mv(const afe_bq769_t *d, uint8_t trip);
+uint16_t afe_bq769_uv_mv(const afe_bq769_t *d, uint8_t trip);
+
+/*
+ * 由温度反推热敏电阻分压（mV），是查表的逆运算。
+ * 供寄存器模型构造 TS1 用，也可用于自检：把读回的温度再转成 mV，
+ * 与实际分压比对，能判断换算表有没有被改坏。
+ */
+int32_t afe_bq769_temp_to_mv(int16_t dc);
 
 #endif /* AFE_BQ769_H */

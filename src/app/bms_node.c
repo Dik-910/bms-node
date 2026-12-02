@@ -22,6 +22,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "afe_bq769.h"
+#include "afe_sim.h"
+#include "bms_afe.h"
 #include "bms_dtc.h"
 #include "bms_filter.h"
 #include "bms_persist.h"
@@ -56,6 +59,10 @@ static bms_sample_t g_raw;      /* 未滤波 */
 static bms_sample_t g_filt;     /* 滤波后，用于上报与展示 */
 
 static bms_chan_t g_ch_mv, g_ch_ma, g_ch_tc;
+
+/* AFE 模式下的单体极值。0 表示没有单节数据（场景源只有包级量） */
+static uint16_t g_cell_min;
+static uint16_t g_cell_max;
 
 static const uint8_t g_vin[17] = "LSVBM1234567890A";
 
@@ -245,6 +252,23 @@ static int read_soh(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x010A / 0x010B：单体最低 / 最高电压。场景源只有包级量时返回 0 */
+static int read_cell_min(uint8_t *out, uint8_t *len)
+{
+    out[0] = (uint8_t)(g_cell_min >> 8);
+    out[1] = (uint8_t)(g_cell_min & 0xFF);
+    *len = 2;
+    return 0;
+}
+
+static int read_cell_max(uint8_t *out, uint8_t *len)
+{
+    out[0] = (uint8_t)(g_cell_max >> 8);
+    out[1] = (uint8_t)(g_cell_max & 0xFF);
+    *len = 2;
+    return 0;
+}
+
 /* 0x0109：等效全循环 ×1000，4 字节大端。1000 表示 1.0 个循环 */
 static int read_efc(uint8_t *out, uint8_t *len)
 {
@@ -358,6 +382,8 @@ static const uds_did_entry_t g_dids[] =
     {0x0107, 0, 0, read_dtc_count,   0, UDS_SESSION_DEFAULT, 0},
     {0x0108, 0, 0, read_soh,         0, UDS_SESSION_DEFAULT, 0},
     {0x0109, 0, 0, read_efc,         0, UDS_SESSION_DEFAULT, 0},
+    {0x010A, 0, 0, read_cell_min,    0, UDS_SESSION_DEFAULT, 0},
+    {0x010B, 0, 0, read_cell_max,    0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
 };
@@ -384,6 +410,93 @@ static void on_signal(int sig)
     g_stop = 1;
 }
 
+
+/* ---------- 采样源 ---------- */
+
+/*
+ * 两种来源：
+ *
+ *   scene —— 场景脚本直接给出包级量，不经过 AFE。演示与 CI 的默认路径。
+ *   afe   —— 把场景拆成单节真值写进 BQ769x0 寄存器模型，再走完整驱动读回来，
+ *            业务层拿到的是量化过的值（14 位 ADC、6 mV 步进的温度表）。
+ *
+ * 后者的意义是证明抽象层真的能插进主循环，而不只是在单测里跑通。
+ * 它仍然不是真实硬件：芯片行为来自 afe_sim，不是 I2C 上的实物。
+ */
+typedef struct
+{
+    int         afe_mode;
+    afe_sim_t   sim;
+    afe_bq769_t drv;
+    bms_afe_t   afe;
+} source_t;
+
+static int source_init(source_t *src, int afe_mode)
+{
+    memset(src, 0, sizeof(*src));
+    src->afe_mode = afe_mode;
+
+    if (!afe_mode)
+        return 0;
+
+    afe_sim_init(&src->sim, BMS_DEFAULT_CELLS);
+
+    if (afe_bq769_bind(&src->drv, afe_sim_i2c(), &src->sim,
+                       BMS_DEFAULT_CELLS) != BMS_AFE_OK)
+        return -1;
+
+    return bms_afe_init(&src->afe, afe_bq769_ops(), &src->drv);
+}
+
+static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
+{
+    bms_sample_t s = scene_sample(elapsed_ms);
+
+    g_cell_min = 0;
+    g_cell_max = 0;
+
+    if (!src->afe_mode)
+        return s;
+
+    {
+        bms_afe_sample_t a;
+        int per = (int)(s.pack_mv / BMS_DEFAULT_CELLS);
+        int i;
+
+        for (i = 0; i < BMS_DEFAULT_CELLS; i++)
+        {
+            /* ±2 mV 的不均衡，让最高与最低单体不是同一个数 */
+            int off = (i % 5) - 2;
+            int mv = per + off;
+
+            if (mv < 0)
+                mv = 0;
+
+            afe_sim_set_cell(&src->sim, (uint8_t)i, (uint16_t)mv);
+        }
+
+        afe_sim_set_current(&src->sim, s.current_ma);
+        afe_sim_set_ts1_mv(&src->sim, afe_bq769_temp_to_mv(s.temp_dc));
+
+        if (bms_afe_read(&src->afe, &a) != BMS_AFE_OK)
+            return s;      /* 读失败退回场景值，不让主循环卡住 */
+
+        s.pack_mv = a.pack_mv;
+        s.current_ma = a.current_ma;
+        s.temp_dc = a.temp_dc;
+
+        for (i = 0; i < (int)a.cells; i++)
+        {
+            if (g_cell_min == 0 || a.cell_mv[i] < g_cell_min)
+                g_cell_min = a.cell_mv[i];
+            if (a.cell_mv[i] > g_cell_max)
+                g_cell_max = a.cell_mv[i];
+        }
+    }
+
+    return s;
+}
+
 int main(int argc, char **argv)
 {
     can_socketcan_t sk;
@@ -400,6 +513,8 @@ int main(int argc, char **argv)
     const char *nvm_path = "bms_params.bin";
     int seconds = 30;
     int reset_nvm = 0;
+    int afe_mode = 0;
+    source_t src;
     uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0, last_flush = 0;
     int last_state = -1;
 
@@ -413,6 +528,8 @@ int main(int argc, char **argv)
             nvm_path = argv[++i];
         else if (strcmp(argv[i], "--reset-nvm") == 0)
             reset_nvm = 1;
+        else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc)
+            afe_mode = (strcmp(argv[++i], "afe") == 0);
     }
 
     signal(SIGINT, on_signal);
@@ -481,6 +598,19 @@ int main(int argc, char **argv)
      */
     bms_soc_init(&g_soc, &scfg, BMS_DEFAULT_Q_MAH, BMS_DEFAULT_CELLS, 800);
     bms_soh_init(&g_soh, BMS_DEFAULT_Q_MAH);
+
+    /* ---- 采样源 ---- */
+    if (source_init(&src, afe_mode) != 0)
+    {
+        printf("[bms] afe init failed, falling back to scene\n");
+        src.afe_mode = 0;
+        afe_mode = 0;
+    }
+    else if (afe_mode)
+    {
+        printf("[bms] source: BQ769x0 register model, %u cells\n",
+               (unsigned)src.drv.cells);
+    }
 
     /* ---- 参数区：恢复 SOC 锚点、标定参数与故障历史 ---- */
     {
@@ -560,7 +690,7 @@ int main(int argc, char **argv)
         {
             uint32_t dt = (uint32_t)(now - last_sample);
 
-            g_raw = scene_sample(elapsed);
+            g_raw = source_sample(&src, elapsed);
 
             /* 三路独立滤波：电压慢变、电流快变、温度几乎不变 */
             g_filt.pack_mv = (uint32_t)bms_chan_push(&g_ch_mv, (int32_t)g_raw.pack_mv);

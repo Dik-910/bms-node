@@ -127,9 +127,9 @@ static void test_init(void)
     check(r.sim.cc_cfg == BQ_CC_CFG_VALUE, "coulomb counter configured",
           r.sim.cc_cfg, BQ_CC_CFG_VALUE);
 
-    check(r.sim.regs[BQ_REG_OV_TRIP] == afe_bq769_mv_to_trip(&r.drv, 4250),
+    check(r.sim.regs[BQ_REG_OV_TRIP] == afe_bq769_ov_trip(&r.drv, 4250),
           "OV trip written", r.sim.regs[BQ_REG_OV_TRIP], 0);
-    check(r.sim.regs[BQ_REG_UV_TRIP] == afe_bq769_mv_to_trip(&r.drv, 2800),
+    check(r.sim.regs[BQ_REG_UV_TRIP] == afe_bq769_uv_trip(&r.drv, 2800),
           "UV trip written", r.sim.regs[BQ_REG_UV_TRIP], 0);
 }
 
@@ -372,25 +372,40 @@ static void test_trip(void)
     rig_setup(&r, 5);
 
     /*
-     * 8 位阈值对 14 位读数的高 8 位，1 LSB = 64 × 378 µV ≈ 24 mV。
-     * 往返误差不能超过半个 LSB，否则 4.25 V 的判据会漂到 4.27 V。
+     * 编码是「14 位 ADC 码的中间 8 位」：高 2 位固定 10（OV）/ 01（UV），
+     * 低 4 位固定 1000（OV）/ 0000（UV），寄存器只装 [11:4]。
+     *
+     * 4.25 V、gain 378 µV、offset 44 mV：
+     *   adc14 = (4250 − 44) × 1000 / 378 = 11127 = 0x2B77
+     *   OV_T  = (0x2B77 >> 4) & 0xFF = 0xB7 = 183
+     *   回算  = 0x2008 | (0xB7 << 4) = 0x2B78 → 4250 mV
      */
-    t = afe_bq769_mv_to_trip(&r.drv, 4250);
-    check(t == 173, "4.25 V maps to 173", t, 173);
+    t = afe_bq769_ov_trip(&r.drv, 4250);
+    check(t == 0xB7, "4.25 V maps to 0xB7", t, 0xB7);
 
-    back = afe_bq769_trip_to_mv(&r.drv, t);
-    check(diff(back, 4250) <= 20, "round trip within half LSB", back, 4250);
-
-    t = afe_bq769_mv_to_trip(&r.drv, 2800);
-    back = afe_bq769_trip_to_mv(&r.drv, t);
-    check(diff(back, 2800) <= 20, "UV round trip within half LSB", back, 2800);
+    back = afe_bq769_ov_mv(&r.drv, t);
+    check(diff(back, 4250) <= 4, "OV round trip within half a step", back, 4250);
 
     /*
-     * 量程必须覆盖高倍率充电时的瞬时电压。若阈值按 14 位读数的低 4 位对齐，
-     * 满量程只有 1.5 V，4.25 V 早就饱和在 255 上，保护永远不会触发。
+     * 默认值自洽性：0xAC 是芯片出厂默认，对应约 4.18 V。
+     * 这一条能同时验证基址与步进两件事 —— 只对一个的话数值会差很远。
      */
-    check(afe_bq769_mv_to_trip(&r.drv, 6100) < 255, "6.1 V still in range",
-          afe_bq769_mv_to_trip(&r.drv, 6100), 255);
+    back = afe_bq769_ov_mv(&r.drv, 0xAC);
+    check(diff(back, 4184) <= 4, "factory default 0xAC is ~4.18 V", back, 4184);
+
+    /* UV 的基址不同：高 2 位是 01，同一组 gain/offset 下编码不能照抄 OV */
+    t = afe_bq769_uv_trip(&r.drv, 2800);
+    back = afe_bq769_uv_mv(&r.drv, t);
+    check(diff(back, 2800) <= 8, "UV round trip within a step", back, 2800);
+
+    /*
+     * 超出可编码区间的电压必须钳住而不是回绕：
+     * OV 上限 0x2FFF 约 4690 mV，5.0 V 压根表示不了。
+     */
+    check(afe_bq769_ov_trip(&r.drv, 5000) == 0xFF, "above range saturates",
+          afe_bq769_ov_trip(&r.drv, 5000), 0xFF);
+    check(afe_bq769_ov_trip(&r.drv, 2000) == 0x00, "below range saturates",
+          afe_bq769_ov_trip(&r.drv, 2000), 0x00);
 }
 
 int main(void)
