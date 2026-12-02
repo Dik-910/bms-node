@@ -60,6 +60,7 @@ static uint64_t get_u64(const uint8_t *p)
 /* ---------------- 打包 ---------------- */
 
 #define SOC_WIRE_SIZE 16u   /* soc0(4) + charge(8) + corrections(4) */
+#define SOH_WIRE_SIZE 12u   /* q_est(4) + throughput(8) */
 #define PARAM_WIRE_SIZE 4u
 
 static void pack_params(const bms_persist_params_t *pp, uint8_t *out)
@@ -106,7 +107,29 @@ static int pack(bms_persist_t *p, uint8_t *buf, uint16_t size)
     put_u16(&buf[pos], (uint16_t)dtc_len);
     pos += 2u + (uint32_t)dtc_len;
 
+    /* SOH 段放在最后：v1 的解析器读到 dtc 就结束，不会因为多出来的尾巴报错 */
+    if ((uint32_t)size < pos + 2u + SOH_WIRE_SIZE)
+        return -1;
+
+    put_u16(&buf[pos], (uint16_t)SOH_WIRE_SIZE);
+    pos += 2;
+
+    put_u32(&buf[pos], p->soh->q_est_mah);
+    pos += 4;
+    put_u64(&buf[pos], (uint64_t)p->soh->through_ma_ms);
+    pos += 8;
+
     return (int)pos;
+}
+
+/* 学到的容量是否落在可接受区间。0 表示还没学到，永远是合法的 */
+static int soh_q_ok(const bms_soh_t *s, uint32_t q_est)
+{
+    if (q_est == 0)
+        return 1;
+
+    return (q_est * 10u >= s->q_rated_mah * BMS_SOH_Q_MIN_RATIO &&
+            q_est * 10u <= s->q_rated_mah * BMS_SOH_Q_MAX_RATIO);
 }
 
 /*
@@ -116,18 +139,29 @@ static int pack(bms_persist_t *p, uint8_t *buf, uint16_t size)
  * 结构先全部校验、再动状态。这一点是测试逼出来的：
  * 原实现边解析边 import，遇到后半段损坏时 SOC 已经被改成坏值了，
  * 结果是「拒绝了这份数据」却用上了它的一部分。
+ *
+ * v1 与 v2 的差别只有末尾的 SOH 段：v1 读到 dtc 结束，
+ * v2 允许再跟一段 SOH。两个版本都能读，升级不会把已存的 SOC 清掉。
  */
 static int unpack(bms_persist_t *p, const uint8_t *buf, uint16_t len)
 {
     uint32_t total = (uint32_t)len;
+    uint32_t ver;
     uint32_t soc_len;
     uint32_t param_len;
     uint32_t dtc_len;
+    uint32_t soh_len = 0;
     uint32_t soc_off;
     uint32_t param_off;
     uint32_t dtc_off;
+    uint32_t dtc_end;
+    uint32_t soh_off = 0;
 
-    if (total < 7u || buf[0] != (uint8_t)BMS_PERSIST_VERSION)
+    if (total < 7u)
+        return -1;
+
+    ver = buf[0];
+    if (ver < BMS_PERSIST_VERSION_MIN || ver > BMS_PERSIST_VERSION)
         return -1;
 
     soc_len = get_u16(&buf[1]);
@@ -148,8 +182,33 @@ static int unpack(bms_persist_t *p, const uint8_t *buf, uint16_t len)
 
     dtc_len = get_u16(&buf[param_off + param_len]);
     dtc_off = param_off + param_len + 2u;
-    if (dtc_off + dtc_len != total)
+    dtc_end = dtc_off + dtc_len;
+    if (dtc_end > total)
         return -1;
+
+    if (ver == 1u)
+    {
+        /* v1 没有后继段，必须正好用完 */
+        if (dtc_end != total)
+            return -1;
+    }
+    else if (dtc_end < total)
+    {
+        if (dtc_end + 2u > total)
+            return -1;
+
+        soh_len = get_u16(&buf[dtc_end]);
+        soh_off = dtc_end + 2u;
+
+        if (soh_len > BMS_PERSIST_SOH_MAX)
+            return -1;
+        if (soh_off + soh_len != total)
+            return -1;
+
+        if (soh_len >= SOH_WIRE_SIZE &&
+            !soh_q_ok(p->soh, get_u32(&buf[soh_off])))
+            return -1;
+    }
 
     /* ---- 到这里结构可信，才开始覆盖运行态 ---- */
 
@@ -167,7 +226,21 @@ static int unpack(bms_persist_t *p, const uint8_t *buf, uint16_t len)
 
     unpack_params(&buf[param_off], param_len, &p->params);
 
-    return dtc_import(p->dtcs, &buf[dtc_off], (uint16_t)dtc_len);
+    if (dtc_import(p->dtcs, &buf[dtc_off], (uint16_t)dtc_len) < 0)
+        return -1;
+
+    if (soh_len >= SOH_WIRE_SIZE)
+    {
+        bms_soh_state_t st;
+
+        st.q_est_mah    = get_u32(&buf[soh_off]);
+        st.through_ma_ms = (int64_t)get_u64(&buf[soh_off + 4]);
+
+        if (bms_soh_import(p->soh, &st) != 0)
+            return -1;
+    }
+
+    return 0;
 }
 
 /* ---------------- 写频率控制 ---------------- */
@@ -212,6 +285,14 @@ static uint32_t state_signature(const bms_persist_t *p)
     h = mix(h, p->soc->corrections);
     h = mix(h, p->params.ov_mv);
 
+    /*
+     * 学到的容量要进签名（它变化就意味着该落盘），
+     * 但吞吐量不进：它每一步都在涨，进了签名等于永久处于「有变化」状态，
+     * 会把写频率顶到最小间隔上去。吞吐量本身靠其他变化顺带存下 ——
+     * 空闲时它也不涨，所以不会丢。
+     */
+    h = mix(h, p->soh->q_est_mah);
+
     h = mix(h, st->cycle);
     h = mix(h, st->count);
 
@@ -255,8 +336,8 @@ static int do_save(bms_persist_t *p, uint32_t now_ms)
 /* ---------------- 对外接口 ---------------- */
 
 static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
-                         bms_soc_t *soc, const bms_persist_params_t *def,
-                         uint32_t now_ms)
+                         bms_soc_t *soc, bms_soh_t *soh,
+                         const bms_persist_params_t *def, uint32_t now_ms)
 {
     const uint8_t *data;
     uint16_t len = 0;
@@ -266,6 +347,7 @@ static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
     p->nvm = nvm;
     p->dtcs = dtcs;
     p->soc = soc;
+    p->soh = soh;
     p->params = *def;
 
     /* nvm 必须已经 mount 过：那一层会重置自身状态，顺序反了会清掉刚读到的数据 */
@@ -299,10 +381,10 @@ static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
 }
 
 int bms_persist_boot(bms_persist_t *p, nvm_store_t *nvm, const nvm_dev_t *dev,
-                     int reset, dtc_store_t *dtcs, bms_soc_t *soc,
+                     int reset, dtc_store_t *dtcs, bms_soc_t *soc, bms_soh_t *soh,
                      const bms_persist_params_t *def, uint32_t now_ms)
 {
-    if (p == 0 || nvm == 0 || dev == 0 || dtcs == 0 || soc == 0 || def == 0)
+    if (p == 0 || nvm == 0 || dev == 0 || dtcs == 0 || soc == 0 || soh == 0 || def == 0)
         return -1;
 
     if (dev->erase == 0 || dev->read == 0 || dev->write == 0)
@@ -314,7 +396,7 @@ int bms_persist_boot(bms_persist_t *p, nvm_store_t *nvm, const nvm_dev_t *dev,
     if (nvm_store_mount(nvm, dev) != 0)
         return -1;
 
-    if (persist_mount(p, nvm, dtcs, soc, def, now_ms) != 0)
+    if (persist_mount(p, nvm, dtcs, soc, soh, def, now_ms) != 0)
         return -1;
 
     /*

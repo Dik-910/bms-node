@@ -27,6 +27,7 @@
 #include "bms_persist.h"
 #include "bms_protect.h"
 #include "bms_soc.h"
+#include "bms_soh.h"
 #include "bms_types.h"
 
 #include "can_driver.h"
@@ -50,6 +51,7 @@ static volatile int g_stop;
 
 static bms_prot_t   g_prot;
 static bms_soc_t    g_soc;
+static bms_soh_t    g_soh;
 static bms_sample_t g_raw;      /* 未滤波 */
 static bms_sample_t g_filt;     /* 滤波后，用于上报与展示 */
 
@@ -232,6 +234,30 @@ static int read_soc(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x0108：SOH 千分比。没学到之前报 1000（未知按满值，不报 0） */
+static int read_soh(uint8_t *out, uint8_t *len)
+{
+    int32_t v = bms_soh_get(&g_soh);
+
+    out[0] = (uint8_t)((v >> 8) & 0xFF);
+    out[1] = (uint8_t)(v & 0xFF);
+    *len = 2;
+    return 0;
+}
+
+/* 0x0109：等效全循环 ×1000，4 字节大端。1000 表示 1.0 个循环 */
+static int read_efc(uint8_t *out, uint8_t *len)
+{
+    uint32_t v = bms_soh_efc_milli(&g_soh);
+
+    out[0] = (uint8_t)((v >> 24) & 0xFF);
+    out[1] = (uint8_t)((v >> 16) & 0xFF);
+    out[2] = (uint8_t)((v >> 8) & 0xFF);
+    out[3] = (uint8_t)(v & 0xFF);
+    *len = 4;
+    return 0;
+}
+
 static int read_prot_state(uint8_t *out, uint8_t *len)
 {
     out[0] = (uint8_t)bms_prot_state(&g_prot);
@@ -330,6 +356,8 @@ static const uds_did_entry_t g_dids[] =
     {0x0105, 0, 0, read_prot_state,  0, UDS_SESSION_DEFAULT, 0},
     {0x0106, 0, 0, read_faults,      0, UDS_SESSION_DEFAULT, 0},
     {0x0107, 0, 0, read_dtc_count,   0, UDS_SESSION_DEFAULT, 0},
+    {0x0108, 0, 0, read_soh,         0, UDS_SESSION_DEFAULT, 0},
+    {0x0109, 0, 0, read_efc,         0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
 };
@@ -452,6 +480,7 @@ int main(int argc, char **argv)
      * 所以这个值只在首次上电（或参数区损坏）时生效。
      */
     bms_soc_init(&g_soc, &scfg, BMS_DEFAULT_Q_MAH, BMS_DEFAULT_CELLS, 800);
+    bms_soh_init(&g_soh, BMS_DEFAULT_Q_MAH);
 
     /* ---- 参数区：恢复 SOC 锚点、标定参数与故障历史 ---- */
     {
@@ -465,7 +494,7 @@ int main(int argc, char **argv)
             printf("[bms] nvm: cannot open %s, state will not persist\n", nvm_path);
         }
         else if (bms_persist_boot(&g_persist, &g_nvm, nvm_file_dev(&g_nvm_file),
-                                  reset_nvm, &g_dtcs, &g_soc, &pdef,
+                                  reset_nvm, &g_dtcs, &g_soc, &g_soh, &pdef,
                                   (uint32_t)now_ms()) == 0)
         {
             restored = 1;
@@ -538,8 +567,21 @@ int main(int argc, char **argv)
             g_filt.current_ma = bms_chan_push(&g_ch_ma, g_raw.current_ma);
             g_filt.temp_dc = (int16_t)bms_chan_push(&g_ch_tc, g_raw.temp_dc);
 
-            /* SOC 用原始电流积分：滤波会引入滞后，积分不需要平滑 */
-            bms_soc_step(&g_soc, g_raw.current_ma, g_raw.pack_mv, g_raw.temp_dc, dt);
+            /*
+             * SOC 用原始电流积分：滤波会引入滞后，积分不需要平滑。
+             *
+             * SOH 紧跟其后，并把「刚才是不是发生了 OCV 修正」告诉它 ——
+             * 容量学习只认 OCV 定死的端点，用积分自己推出来的 SOC 反推容量
+             * 是循环论证，算出来永远等于标称值。
+             */
+            {
+                uint32_t corr_before = g_soc.corrections;
+
+                bms_soc_step(&g_soc, g_raw.current_ma, g_raw.pack_mv, g_raw.temp_dc, dt);
+
+                bms_soh_step(&g_soh, g_raw.current_ma, bms_soc_get(&g_soc),
+                             g_soc.corrections != corr_before, dt);
+            }
 
             bms_prot_step(&g_prot, &g_raw, &g_filt, dt);
 

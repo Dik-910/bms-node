@@ -21,6 +21,7 @@
 #include "bms_dtc.h"
 #include "bms_persist.h"
 #include "bms_soc.h"
+#include "bms_soh.h"
 #include "nvm_file.h"
 
 #define NVM_PATH "test/.persist.bin"
@@ -50,6 +51,7 @@ typedef struct
     nvm_store_t    nvm;
     dtc_store_t    dtcs;
     bms_soc_t      soc;
+    bms_soh_t      soh;
     bms_persist_t  persist;
 } board_t;
 
@@ -75,11 +77,12 @@ static int board_boot(board_t *b, int reset, uint32_t now_ms)
 
     bms_soc_default_cfg(&scfg);
     bms_soc_init(&b->soc, &scfg, 100000, 5, 800);
+    bms_soh_init(&b->soh, 100000);
 
     def.ov_mv = 4250;
 
     return bms_persist_boot(&b->persist, &b->nvm, nvm_file_dev(&b->file),
-                            reset, &b->dtcs, &b->soc, &def, now_ms);
+                            reset, &b->dtcs, &b->soc, &b->soh, &def, now_ms);
 }
 
 static void board_shutdown(board_t *b, uint32_t now_ms)
@@ -112,6 +115,11 @@ static void put_u32(uint8_t *p, uint32_t v)
 {
     for (int i = 0; i < 4; i++)
         p[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);
+}
+
+static uint16_t get_u16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
 static void test_first_boot(void)
@@ -366,6 +374,102 @@ static void test_reset(void)
     board_shutdown(&b, 4000);
 }
 
+static void test_soh_survives(void)
+{
+    board_t b;
+
+    printf("\nSOH across power cycle\n");
+    fresh_file();
+
+    board_boot(&b, 0, 1000);
+
+    b.soh.q_est_mah = 93000;
+    b.soh.through_ma_ms = 3600000LL * 25000;    /* 25 Ah 吞吐 */
+
+    board_shutdown(&b, 2000);
+
+    {
+        board_t b2;
+
+        board_boot(&b2, 0, 3000);
+
+        check(bms_soh_get(&b2.soh) == 930, "SOH restored", bms_soh_get(&b2.soh), 930);
+        check(b2.soh.q_est_mah == 93000, "learned capacity restored",
+              b2.soh.q_est_mah, 93000);
+        check(bms_soh_throughput_mah(&b2.soh) == 25000, "throughput restored",
+              bms_soh_throughput_mah(&b2.soh), 25000);
+
+        board_shutdown(&b2, 4000);
+    }
+}
+
+/*
+ * 旧格式（v1）的数据必须还能读。
+ *
+ * 做法是把当前 v2 的负载切掉尾部的 SOH 段、版本号改回 1，
+ * 等价于一块还没升级过的板子留下的参数区。升级固件不该让已存的
+ * SOC 锚点失效 —— 那等于每次升级都把电池当成满电重新开始。
+ */
+static void test_v1_blob_still_readable(void)
+{
+    board_t b;
+    nvm_file_ctx_t f;
+    nvm_store_t st;
+    uint8_t buf[1024];
+    const uint8_t *data;
+    uint16_t len = 0;
+    int wrote = 0;
+
+    printf("\nVersion 1 blob is still readable\n");
+    fresh_file();
+
+    board_boot(&b, 0, 1000);
+    b.soc.soc0_permille = 600;
+    b.soc.charge_ma_ms = 0;
+    b.soh.q_est_mah = 88000;
+    board_shutdown(&b, 2000);
+
+    if (nvm_file_open(&f, NVM_PATH, NVM_SIZE) == 0)
+    {
+        if (nvm_store_mount(&st, nvm_file_dev(&f)) == 0)
+        {
+            data = nvm_store_data(&st, &len);
+            if (data != 0 && len > 0)
+            {
+                uint32_t pos;
+
+                memcpy(buf, data, len);
+
+                /* 按各段长度跳到 dtc 段末尾 */
+                pos = 3u + (uint32_t)get_u16(&buf[1]);
+                pos += 2u + (uint32_t)get_u16(&buf[pos]);
+                pos += 2u + (uint32_t)get_u16(&buf[pos]);
+
+                buf[0] = 1u;    /* 版本改回 v1，尾巴丢掉 */
+
+                wrote = (nvm_store_save(&st, buf, (uint16_t)pos) == 0);
+            }
+        }
+        nvm_file_close(&f);
+    }
+
+    check(wrote == 1, "v1 blob written", wrote, 1);
+
+    {
+        board_t b2;
+
+        check(board_boot(&b2, 0, 3000) == 0, "boot on v1 data", 0, 0);
+        check(b2.persist.loaded == 1, "v1 accepted as valid", b2.persist.loaded, 1);
+        check(bms_soc_get(&b2.soc) == 600, "soc anchor survived the format change",
+              bms_soc_get(&b2.soc), 600);
+        check(b2.soh.q_est_mah == 0, "soh section absent, stays unknown",
+              b2.soh.q_est_mah, 0);
+        check(bms_soh_get(&b2.soh) == 1000, "soh reports full", bms_soh_get(&b2.soh), 1000);
+
+        board_shutdown(&b2, 4000);
+    }
+}
+
 int main(void)
 {
     printf("=== bms_persist_test ===\n");
@@ -378,6 +482,8 @@ int main(void)
     test_bad_anchor();
     test_write_throttle();
     test_reset();
+    test_soh_survives();
+    test_v1_blob_still_readable();
 
     fresh_file();
 

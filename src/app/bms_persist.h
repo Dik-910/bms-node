@@ -20,11 +20,21 @@
 #include <stdint.h>
 
 #include "bms_soc.h"
+#include "bms_soh.h"
 #include "dtc.h"
 #include "nvm_store.h"
 
-/* 负载第一字节。字段或含义变化必须递增 */
-#define BMS_PERSIST_VERSION 1u
+/*
+ * 负载第一字节。字段或含义变化必须递增。
+ *
+ * 版本 2 在末尾追加了 SOH 段。布局是「按长度跳转」的，所以 v2 的解析器
+ * 能原样读 v1 的数据（读到 dtc 段就结束，SOH 留默认），不会因为升级
+ * 就把已存的 SOC 锚点清回默认值。
+ */
+#define BMS_PERSIST_VERSION 2u
+
+/* 能读懂的最老版本 */
+#define BMS_PERSIST_VERSION_MIN 1u
 
 /* 两次写入的最小间隔。真实 Flash 单页擦写寿命 1 万~10 万次，
  * 这个间隔把最坏情况压到 0.5 次/秒 */
@@ -33,10 +43,13 @@
 /* 各段预留长度。加字段时只要不超过，旧数据仍可读 */
 #define BMS_PERSIST_SOC_MAX   24
 #define BMS_PERSIST_PARAM_MAX 16
+#define BMS_PERSIST_SOH_MAX   16
 
-/* ver(1) + soc_len(2) + soc + param_len(2) + params + dtc_len(2) + dtc */
+/* ver(1) + soc_len(2) + soc + param_len(2) + params + dtc_len(2) + dtc
+ *        + soh_len(2) + soh        （v2 起才有，v1 读到 dtc 就结束） */
 #define BMS_PERSIST_BLOB_MAX (1u + 2u + BMS_PERSIST_SOC_MAX + 2u + \
-                              BMS_PERSIST_PARAM_MAX + 2u + DTC_BLOB_MAX)
+                              BMS_PERSIST_PARAM_MAX + 2u + DTC_BLOB_MAX + \
+                              2u + BMS_PERSIST_SOH_MAX)
 
 typedef struct
 {
@@ -48,6 +61,7 @@ typedef struct
     nvm_store_t *nvm;
     dtc_store_t *dtcs;
     bms_soc_t   *soc;
+    bms_soh_t   *soh;
 
     bms_persist_params_t params;
 
@@ -75,7 +89,7 @@ typedef struct
  * 返回 0 成功，负值表示设备不可用；调用方应当降级运行而不是退出。
  */
 int bms_persist_boot(bms_persist_t *p, nvm_store_t *nvm, const nvm_dev_t *dev,
-                     int reset, dtc_store_t *dtcs, bms_soc_t *soc,
+                     int reset, dtc_store_t *dtcs, bms_soc_t *soc, bms_soh_t *soh,
                      const bms_persist_params_t *def, uint32_t now_ms);
 
 /*
