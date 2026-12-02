@@ -1,0 +1,514 @@
+/*
+ * afe_bq769.c —— BQ769x0 AFE 驱动实现
+ */
+#include "afe_bq769.h"
+
+/* ---------------- CRC8（SMBus PEC） ---------------- */
+
+static uint8_t crc8_update(uint8_t crc, uint8_t byte)
+{
+    crc ^= byte;
+    for (uint8_t i = 0; i < 8; i++)
+        crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x07u) : (uint8_t)(crc << 1);
+    return crc;
+}
+
+uint8_t afe_bq769_crc8(const uint8_t *data, uint8_t len)
+{
+    uint8_t crc = 0;
+
+    if (data == 0)
+        return 0;
+
+    for (uint8_t i = 0; i < len; i++)
+        crc = crc8_update(crc, data[i]);
+
+    return crc;
+}
+
+/* ---------------- 寄存器读写 ---------------- */
+
+#define BQ_MAX_BLOCK 8
+
+int afe_bq769_write_reg(afe_bq769_t *d, uint8_t reg, uint8_t val)
+{
+    uint8_t tx[3];
+    uint8_t buf[3];
+
+    if (d == 0 || d->i2c.xfer == 0)
+        return BMS_AFE_E_ARG;
+
+    /*
+     * 写帧是 [reg, data, crc]，CRC 覆盖「8 位写地址 + 寄存器 + 数据」。
+     * 参与运算的是 8 位地址（0x10），不是 7 位形式。
+     */
+    buf[0] = (uint8_t)(d->addr7 << 1);
+    buf[1] = reg;
+    buf[2] = val;
+
+    tx[0] = reg;
+    tx[1] = val;
+    tx[2] = afe_bq769_crc8(buf, 3);
+
+    if (d->i2c.xfer(d->i2c_ctx, d->addr7, tx, 3, 0, 0) != 0)
+        return BMS_AFE_E_IO;
+
+    return BMS_AFE_OK;
+}
+
+/*
+ * 连续读 n 个寄存器。返回的数据与校验码交替出现，所以申请的是 2n 字节。
+ *
+ * 第 i 个字节的 CRC 覆盖「8 位读地址 + data[0..i]」，是累积的：
+ * 只验第一个字节会在多字节读时漏掉后面几位的翻转。
+ */
+static int bq_read_block(afe_bq769_t *d, uint8_t reg, uint8_t *out, uint8_t n)
+{
+    uint8_t rx[BQ_MAX_BLOCK * 2];
+    uint8_t tx = reg;
+    uint8_t crc;
+
+    if (d == 0 || out == 0 || n == 0 || n > BQ_MAX_BLOCK)
+        return BMS_AFE_E_ARG;
+
+    if (d->i2c.xfer(d->i2c_ctx, d->addr7, &tx, 1, rx, (uint8_t)(n * 2)) != 0)
+        return BMS_AFE_E_IO;
+
+    crc = crc8_update(0, (uint8_t)((d->addr7 << 1) | 1u));
+    for (uint8_t i = 0; i < n; i++)
+    {
+        crc = crc8_update(crc, rx[i * 2]);
+        if (crc != rx[i * 2 + 1])
+        {
+            d->crc_errors++;
+            return BMS_AFE_E_CRC;
+        }
+        out[i] = rx[i * 2];
+    }
+
+    return BMS_AFE_OK;
+}
+
+int afe_bq769_read_reg(afe_bq769_t *d, uint8_t reg, uint8_t *val)
+{
+    return bq_read_block(d, reg, val, 1);
+}
+
+/* ---------------- 物理量换算 ---------------- */
+
+/* 14 位 ADC 码，高字节的低 6 位有效 */
+static uint16_t adc14(uint8_t hi, uint8_t lo)
+{
+    return (uint16_t)((((uint16_t)hi & 0x3Fu) << 8) | (uint16_t)lo);
+}
+
+static int32_t cell_adc_to_mv(const afe_bq769_t *d, uint16_t adc)
+{
+    return (int32_t)d->gain_uv * (int32_t)adc / 1000 + d->offset_mv;
+}
+
+/*
+ * NTC 10K（B = 3950）配 10 kΩ 上拉到 3.3 V 的分压表，
+ * 由 Beta 方程逐点算出，不是实测标定值 —— 换热敏电阻要重新生成。
+ * 温度越低阻值越大、分压越高，所以 mV 递减而温度递增。
+ */
+typedef struct
+{
+    int16_t mv;
+    int16_t dc;   /* 0.1 ℃ */
+} ntc_point_t;
+
+static const ntc_point_t g_ntc[] =
+{
+    {3014, -200}, {2944, -160}, {2862, -120},
+    {2768,  -80}, {2661,  -40}, {2543,    0},
+    {2415,   40}, {2278,   80}, {2134,  120},
+    {1985,  160}, {1836,  200}, {1687,  240},
+    {1541,  280}, {1401,  320}, {1268,  360},
+    {1143,  400}, {1028,  440}, { 921,  480},
+    { 824,  520}, { 736,  560}, { 657,  600},
+};
+
+#define NTC_POINTS ((int)(sizeof(g_ntc) / sizeof(g_ntc[0])))
+
+static int16_t ntc_mv_to_dc(int32_t mv)
+{
+    for (int i = 0; i < NTC_POINTS - 1; i++)
+    {
+        if (mv <= g_ntc[i].mv && mv > g_ntc[i + 1].mv)
+        {
+            int32_t span_mv = (int32_t)g_ntc[i].mv - g_ntc[i + 1].mv;
+            int32_t span_dc = (int32_t)g_ntc[i + 1].dc - g_ntc[i].dc;
+
+            return (int16_t)(g_ntc[i].dc + ((int32_t)g_ntc[i].mv - mv) * span_dc / span_mv);
+        }
+    }
+
+    /* 超出表范围按端点饱和：开路（接近 3.3 V）判最冷，短路判最热 */
+    if (mv > g_ntc[0].mv)
+        return g_ntc[0].dc;
+
+    return g_ntc[NTC_POINTS - 1].dc;
+}
+
+uint8_t afe_bq769_mv_to_trip(const afe_bq769_t *d, uint16_t mv)
+{
+    int32_t adc;
+    int32_t trip;
+
+    if (d == 0 || d->gain_uv == 0)
+        return 0;
+
+    adc = ((int32_t)mv - d->offset_mv) * 1000 / (int32_t)d->gain_uv;
+    trip = adc >> 6;              /* 8 位阈值对应 14 位读数的高 8 位 */
+
+    if (trip < 0)
+        trip = 0;
+    if (trip > 255)
+        trip = 255;
+
+    return (uint8_t)trip;
+}
+
+uint16_t afe_bq769_trip_to_mv(const afe_bq769_t *d, uint8_t trip)
+{
+    int32_t adc;
+
+    if (d == 0)
+        return 0;
+
+    /* 取该档的中间值，往返换算的误差不超过半个 LSB */
+    adc = ((int32_t)trip << 6) + 32;
+
+    return (uint16_t)(adc * (int32_t)d->gain_uv / 1000 + d->offset_mv);
+}
+
+/* ---------------- 操作表实现 ---------------- */
+
+static int bq_init(void *ctx)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    uint8_t g1 = 0;
+    uint8_t g2 = 0;
+    uint8_t off = 0;
+    uint8_t back = 0;
+    uint32_t gain;
+    int rc;
+
+    if (d == 0)
+        return BMS_AFE_E_ARG;
+
+    /*
+     * 1. 读出厂校准值。
+     *
+     * ADCGAIN 是 5 位：ADCGAIN1 的 bit[3:2] 是高 2 位，ADCGAIN2 的 bit[7:5]
+     * 是低 3 位，拼起来再加 365 得到 µV/LSB。典型值 378，逐片不同，
+     * 所以不能写死 —— 写死会让每节电压差几 mV，SOC 平台期直接吃掉几个百分点。
+     */
+    rc = afe_bq769_read_reg(d, BQ_REG_ADCGAIN1, &g1);
+    if (rc != BMS_AFE_OK)
+        return rc;
+    rc = afe_bq769_read_reg(d, BQ_REG_ADCGAIN2, &g2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+    rc = afe_bq769_read_reg(d, BQ_REG_ADCOFFSET, &off);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    gain = 365u + ((((uint32_t)g1 & 0x0Cu) << 1) | (((uint32_t)g2 & 0xE0u) >> 5));
+
+    d->gain_uv = (uint16_t)gain;
+    d->offset_mv = (int16_t)(int8_t)off;
+
+    /*
+     * 2. 打开 ADC 与外部温感（TEMP_SEL = 1 表示用 TS 引脚上的热敏电阻）。
+     *    库伦计数也使能，但充放电管保持关闭 —— 什么时候合闸是策略问题，
+     *    由 set_fet 决定，不该由初始化替业务做决定。
+     */
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL1,
+                             BQ_CTRL1_ADC_EN | BQ_CTRL1_TEMP_SEL);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    d->ctrl2 = BQ_CTRL2_CC_EN;
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL2, d->ctrl2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    /*
+     * 3. 硬件保护。这一组阈值是芯片自己比较的，不经过 MCU：
+     *    短路 400 µs、过流 1280 ms、过压 2 s、欠压 4 s。
+     *    延时不是随便填的 —— 短路要快到继电器来不及烧，欠压可以慢，
+     *    否则一个负载突加就会误断主回路。
+     */
+    rc = afe_bq769_write_reg(d, BQ_REG_PROTECT1, 0x07u | (3u << 3));  /* SCD 7 档 / 400µs */
+    if (rc != BMS_AFE_OK)
+        return rc;
+    rc = afe_bq769_write_reg(d, BQ_REG_PROTECT2, 0x0Fu | (7u << 4));  /* OCD 15 档 / 1280ms */
+    if (rc != BMS_AFE_OK)
+        return rc;
+    rc = afe_bq769_write_reg(d, BQ_REG_PROTECT3, (1u << 4) | (1u << 6));
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_OV_TRIP, afe_bq769_mv_to_trip(d, d->ov_mv));
+    if (rc != BMS_AFE_OK)
+        return rc;
+    rc = afe_bq769_write_reg(d, BQ_REG_UV_TRIP, afe_bq769_mv_to_trip(d, d->uv_mv));
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_CC_CFG, BQ_CC_CFG_VALUE);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    /*
+     * 4. 回读确认配置真的写进去了。
+     *    I2C 写成功只代表从机应答了地址，不代表它接受了内容；
+     *    不复读的话，配置寄存器被芯片忽略时整机看起来一切正常。
+     */
+    rc = afe_bq769_read_reg(d, BQ_REG_SYS_CTRL1, &back);
+    if (rc != BMS_AFE_OK)
+        return rc;
+    if ((back & BQ_CTRL1_ADC_EN) == 0)
+        return BMS_AFE_E_IO;
+
+    d->ready = 1;
+    return BMS_AFE_OK;
+}
+
+static int bq_read(void *ctx, bms_afe_sample_t *out)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    uint8_t  buf[2];
+    int      rc;
+    int32_t  pack_mv = 0;
+    int32_t  cc;
+    uint16_t adc;
+    int      i;
+
+    if (d == 0 || out == 0)
+        return BMS_AFE_E_ARG;
+    if (!d->ready)
+        return BMS_AFE_E_ARG;
+
+    out->cells = d->cells;
+
+    /* 1. 每节电压：VCn_HI/LO 连续两个字节 */
+    for (i = 0; i < (int)d->cells; i++)
+    {
+        rc = bq_read_block(d, (uint8_t)(BQ_REG_VC1_HI + i * 2), buf, 2);
+        if (rc != BMS_AFE_OK)
+            return rc;
+
+        out->cell_mv[i] = (uint16_t)cell_adc_to_mv(d, adc14(buf[0], buf[1]));
+    }
+
+    /*
+     * 2. 整包电压。寄存器里存的是 1/4 值 —— 15 串最高 60 V，
+     *    14 位放不下，所以硬件先分压再采，偏移量按串数累加。
+     */
+    rc = bq_read_block(d, BQ_REG_BAT_HI, buf, 2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    adc = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+    pack_mv = (int32_t)4 * d->gain_uv * (int32_t)adc / 1000
+              + (int32_t)d->cells * d->offset_mv;
+    out->pack_mv = (pack_mv > 0) ? (uint32_t)pack_mv : 0u;
+
+    /*
+     * 3. 电流。CC 寄存器按瞬时值解释：1 LSB = 8.44 µV，
+     *    除以分流电阻即得电流。充电为正、放电为负，
+     *    因为 CC 是有符号 16 位，符号就是电流方向。
+     *
+     *    严格的用法是两次读差分再按时间积分，本驱动不做 ——
+     *    软件侧已经有 bms_soc 的安时积分，两套积分器会互相打架。
+     */
+    rc = bq_read_block(d, BQ_REG_CC_HI, buf, 2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    cc = (int32_t)(int16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+    {
+        int64_t den = (int64_t)1000 * d->shunt_mohm;
+
+        if (den == 0)
+            return BMS_AFE_E_ARG;
+        out->current_ma = (int32_t)((cc * 8440 + den / 2) / den);
+    }
+
+    /* 4. 温度：TS1 的 14 位码先换成热敏电阻两端 mV，再查表 */
+    rc = bq_read_block(d, BQ_REG_TS1_HI, buf, 2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    adc = adc14(buf[0], buf[1]);
+    out->temp_dc = ntc_mv_to_dc((int32_t)d->gain_uv * (int32_t)adc / 1000);
+
+    /* 5. 故障位，同时留一份影子给 read_faults */
+    rc = afe_bq769_read_reg(d, BQ_REG_SYS_STAT, &d->status);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    out->faults = d->status;
+    d->reads++;
+
+    return BMS_AFE_OK;
+}
+
+static int bq_set_fet(void *ctx, int chg_on, int dsg_on)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    uint8_t want;
+    uint8_t back = 0;
+    int rc;
+
+    if (d == 0 || !d->ready)
+        return BMS_AFE_E_ARG;
+
+    /*
+     * 不能直接写 0x01 / 0x02 —— SYS_CTRL2 里还有 CC_EN。
+     * 整字节覆盖会把库伦计数关掉，表现为电流一直读到 0。
+     */
+    want = d->ctrl2 & (uint8_t)~(BQ_CTRL2_CHG_ON | BQ_CTRL2_DSG_ON);
+    if (chg_on)
+        want |= BQ_CTRL2_CHG_ON;
+    if (dsg_on)
+        want |= BQ_CTRL2_DSG_ON;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL2, want);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    rc = afe_bq769_read_reg(d, BQ_REG_SYS_CTRL2, &back);
+    if (rc != BMS_AFE_OK)
+        return rc;
+    if ((back & (BQ_CTRL2_CHG_ON | BQ_CTRL2_DSG_ON)) !=
+        (want & (BQ_CTRL2_CHG_ON | BQ_CTRL2_DSG_ON)))
+        return BMS_AFE_E_IO;
+
+    d->ctrl2 = back;
+    return BMS_AFE_OK;
+}
+
+static int bq_read_faults(void *ctx, uint16_t *bits)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    int rc;
+
+    if (d == 0 || bits == 0)
+        return BMS_AFE_E_ARG;
+
+    rc = afe_bq769_read_reg(d, BQ_REG_SYS_STAT, &d->status);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    *bits = d->status;
+    return BMS_AFE_OK;
+}
+
+static int bq_clear_faults(void *ctx)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+
+    if (d == 0)
+        return BMS_AFE_E_ARG;
+
+    /* SYS_STAT 是写 1 清零。XREADY / WAKE 是状态不是故障，不去动它 */
+    return afe_bq769_write_reg(d, BQ_REG_SYS_STAT,
+                               (uint8_t)(BMS_AFE_F_OCD | BMS_AFE_F_SCD |
+                                         BMS_AFE_F_OV | BMS_AFE_F_UV |
+                                         BMS_AFE_F_ALERT));
+}
+
+static const bms_afe_ops_t g_bq769_ops =
+{
+    bq_init,
+    bq_read,
+    bq_set_fet,
+    bq_read_faults,
+    bq_clear_faults,
+};
+
+const bms_afe_ops_t *afe_bq769_ops(void)
+{
+    return &g_bq769_ops;
+}
+
+int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
+                   uint8_t cells)
+{
+    if (d == 0 || i2c == 0 || i2c->xfer == 0)
+        return BMS_AFE_E_ARG;
+    if (cells == 0 || cells > BMS_AFE_MAX_CELLS)
+        return BMS_AFE_E_ARG;
+
+    /* 不用 memset：结构体里有函数指针，清零后再逐个赋值更容易出错 */
+    d->i2c = *i2c;
+    d->i2c_ctx = i2c_ctx;
+    d->addr7 = 0x08;
+    d->cells = cells;
+
+    d->shunt_mohm = 5;        /* 常见值，实机按板子改 */
+    d->ov_mv = 4250;
+    d->uv_mv = 2800;
+
+    d->gain_uv = 378;         /* 读到校准值前的占位，init 会覆盖 */
+    d->offset_mv = 0;
+    d->status = 0;
+    d->ctrl2 = 0;
+    d->reads = 0;
+    d->crc_errors = 0;
+    d->ready = 0;
+
+    return BMS_AFE_OK;
+}
+
+/* ---------------- 业务侧封装 ---------------- */
+
+int bms_afe_init(bms_afe_t *afe, const bms_afe_ops_t *ops, void *ctx)
+{
+    if (afe == 0 || ops == 0)
+        return BMS_AFE_E_ARG;
+
+    afe->ops = ops;
+    afe->ctx = ctx;
+
+    if (ops->init == 0)
+        return BMS_AFE_OK;
+
+    return ops->init(ctx);
+}
+
+int bms_afe_read(bms_afe_t *afe, bms_afe_sample_t *out)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->read == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->read(afe->ctx, out);
+}
+
+int bms_afe_set_fet(bms_afe_t *afe, int chg_on, int dsg_on)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->set_fet == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->set_fet(afe->ctx, chg_on, dsg_on);
+}
+
+int bms_afe_read_faults(bms_afe_t *afe, uint16_t *bits)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->read_faults == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->read_faults(afe->ctx, bits);
+}
+
+int bms_afe_clear_faults(bms_afe_t *afe)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->clear_faults == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->clear_faults(afe->ctx);
+}

@@ -1,0 +1,129 @@
+/*
+ * afe_bq769.h —— TI BQ769x0 系列 AFE 驱动
+ *
+ * 与芯片之间只有一条 I2C 总线，但这条总线上的每一个字节都带 CRC8
+ * （SMBus PEC，多项式 0x07、初值 0x00、不反转、不异或）。
+ * 地址 0x08 是 7 位形式，参与 CRC 计算的是它的 8 位形式：
+ * 写 0x10、读 0x11。
+ *
+ * 帧格式由芯片规定，不能自己改：
+ *
+ *   写寄存器： tx = [reg, data, crc]           crc = CRC8(0x10, reg, data)
+ *   读寄存器： tx = [reg]
+ *              rx = [data0, crc0, data1, crc1, ...]
+ *              crc_i = CRC8(0x11, data0 … data_i)
+ *
+ * 读的时候数据与校验码交替出现，这是 BQ 系列最容易写错的地方：
+ * 按 len 个字节去取，拿到的一半是校验码。
+ *
+ * 换算关系（全部来自芯片手册，与量纲自洽性做过交叉验证）：
+ *
+ *   单节电压 mV = gain_uv × adc14 / 1000 + offset_mv
+ *   整包电压 mV = 4 × gain_uv × adc14 / 1000 + cells × offset_mv
+ *   电流    mA = cc × 8.44 µV / shunt_mΩ
+ *   温度    ℃  = NTC 分压查表
+ *
+ * adc14 是 14 位、按高字节对齐的原始码，取 VC_HI 的低 6 位与 VC_LO 拼起来。
+ */
+#ifndef AFE_BQ769_H
+#define AFE_BQ769_H
+
+#include "bms_afe.h"
+
+/*
+ * 传输层：一次完整事务 = 先写 tx，再读 rx（重复起始位，不发停止位）。
+ * 只读时 tx 只有一个字节（寄存器地址）；只写时 rx_len 为 0。
+ * 返回 0 成功，负值表示 NACK / 超时 / 器件未应答。
+ *
+ * 抽到这一层是为了能在 PC 上换掉物理总线：真板子上是 HAL_I2C_Mem_Read
+ * 或 Linux 的 I2C_RDWR，测试里是 afe_sim 的寄存器模型。
+ */
+typedef struct
+{
+    int (*xfer)(void *ctx, uint8_t addr7,
+                const uint8_t *tx, uint8_t tx_len,
+                uint8_t *rx, uint8_t rx_len);
+} bms_i2c_t;
+
+/* 寄存器地址（BQ76920/30/40 通用，只列本驱动用到的） */
+#define BQ_REG_SYS_STAT   0x00
+#define BQ_REG_CELLBAL1   0x01
+#define BQ_REG_SYS_CTRL1  0x04
+#define BQ_REG_SYS_CTRL2  0x05
+#define BQ_REG_PROTECT1   0x06
+#define BQ_REG_PROTECT2   0x07
+#define BQ_REG_PROTECT3   0x08
+#define BQ_REG_OV_TRIP    0x09
+#define BQ_REG_UV_TRIP    0x0A
+#define BQ_REG_CC_CFG     0x0B
+#define BQ_REG_VC1_HI     0x0C
+#define BQ_REG_BAT_HI     0x2A
+#define BQ_REG_TS1_HI     0x2C
+#define BQ_REG_CC_HI      0x32
+#define BQ_REG_ADCGAIN1   0x50
+#define BQ_REG_ADCOFFSET  0x51
+#define BQ_REG_ADCGAIN2   0x59
+
+/* SYS_CTRL1 位 */
+#define BQ_CTRL1_ADC_EN    0x10
+#define BQ_CTRL1_TEMP_SEL  0x08
+
+/* SYS_CTRL2 位 */
+#define BQ_CTRL2_CHG_ON    0x01
+#define BQ_CTRL2_DSG_ON    0x02
+#define BQ_CTRL2_CC_EN     0x40
+
+/* CC_CFG：连续转换 + 每 250 ms 更新，手册给的固定值 */
+#define BQ_CC_CFG_VALUE    0x19
+
+typedef struct
+{
+    bms_i2c_t i2c;
+    void      *i2c_ctx;
+    uint8_t    addr7;
+    uint8_t    cells;
+
+    uint16_t   shunt_mohm;    /* 分流电阻，mΩ */
+    uint16_t   ov_mv;         /* 单体过压保护阈值 */
+    uint16_t   uv_mv;         /* 单体欠压保护阈值 */
+
+    /* 出厂校准值，每次 init 从芯片读，不写死 */
+    uint16_t   gain_uv;       /* 典型 378 µV/LSB */
+    int16_t    offset_mv;     /* 典型 44 mV */
+
+    uint8_t    status;        /* 最近一次读到的 SYS_STAT */
+    uint8_t    ctrl2;         /* 影子寄存器，改位时不用先读 */
+
+    uint32_t   reads;
+    uint32_t   crc_errors;
+    uint8_t    ready;
+} afe_bq769_t;
+
+/*
+ * 绑定传输层与参数。只填结构体，不碰硬件。
+ * 参数检查通过返回 BMS_AFE_OK，否则 BMS_AFE_E_ARG。
+ */
+int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
+                   uint8_t cells);
+
+/* 操作表，可直接交给 bms_afe_init */
+const bms_afe_ops_t *afe_bq769_ops(void);
+
+/* 寄存器级读写，对外暴露供诊断与测试使用 */
+int afe_bq769_read_reg(afe_bq769_t *d, uint8_t reg, uint8_t *val);
+int afe_bq769_write_reg(afe_bq769_t *d, uint8_t reg, uint8_t val);
+
+/* CRC8（多项式 0x07，初值 0x00），标准校验向量 "123456789" 得 0xF4 */
+uint8_t afe_bq769_crc8(const uint8_t *data, uint8_t len);
+
+/*
+ * 保护阈值的寄存器换算。
+ *
+ * OV_TRIP / UV_TRIP 是 8 位，拿出来和 14 位 ADC 读数的**最高 8 位**比较，
+ * 所以 1 LSB = 64 × gain ≈ 24 mV，量程 0–6.17 V。这个量程是必须的：
+ * 若按低 4 位对齐，满量程只有 1.5 V，连 4.25 V 的阈值都填不进去。
+ */
+uint8_t afe_bq769_mv_to_trip(const afe_bq769_t *d, uint16_t mv);
+uint16_t afe_bq769_trip_to_mv(const afe_bq769_t *d, uint8_t trip);
+
+#endif /* AFE_BQ769_H */

@@ -2,7 +2,7 @@
 
 储能电池包的从控节点固件。承担三件事：
 
-1. **采样**：包电压、电流、温度，两级滤波
+1. **采样**：经 AFE 读取每节电压、电流、温度，两级滤波
 2. **估算**：SOC（安时积分 + OCV 静置修正）
 3. **保护**：四级状态机，过压/欠压/过流/过温/低温，带迟滞与恢复延时
 
@@ -36,11 +36,18 @@ SOC 与保护是 BMS 的核心，也容易出现「能跑但不对」的实现�
     │  bms_filter      │  │  （来自 can-node）    │
     │  bms_soc         │  └──────────────────────┘
     │  bms_protect     │
+    └────────┬─────────┘
+             │  只认物理量
+    ┌────────▼─────────┐
+    │  afe/  采样层     │
+    │  bms_afe.h  接口  │
+    │  afe_bq769  驱动  │──I2C──▶ BQ769x0
+    │  afe_sim    模型  │
     └──────────────────┘
 ```
 
 业务层不依赖任何平台接口：滤波、SOC、保护都是纯函数，可以单独测试，
-也可以原样搬到 STM32（采样源换成 ADC 即可）。
+也可以原样搬到 STM32。采样层同理，换芯片只换操作表。
 
 ## SOC 估算
 
@@ -137,6 +144,77 @@ x -> [滑动平均 8 点] -> [一阶低通 α=0.2] -> y
 坐标基准：电压 mV、电流 mA、温度 0.1℃、SOC 0.1% —— 全部定点，不用浮点。
 目标芯片可能是没有 FPU 的 Cortex-M0/M3。
 
+## AFE 采样层
+
+串联电池包的端电压随串数线性上升，5 串就到 21 V，而 MCU 的 ADC 量程只有 3.3 V。
+每节的共模电压还逐级抬高，无法直接接入。AFE（模拟前端）解决的就是这件事：
+多路开关把每节电压搬到可测范围，一个 14 位 ADC 轮流采样，同时采分流电阻压差与热敏电阻分压，
+并用比较器直接驱动充放电 FET。
+
+`bms_afe.h` 是对业务层的唯一接口：
+
+```c
+typedef struct {
+    int (*init)(void *ctx);
+    int (*read)(void *ctx, bms_afe_sample_t *out);
+    int (*set_fet)(void *ctx, int chg_on, int dsg_on);
+    int (*read_faults)(void *ctx, uint16_t *bits);
+    int (*clear_faults)(void *ctx);
+} bms_afe_ops_t;
+```
+
+`read` 一次取回全部通道。分多次取会让同一次保护判断用上不同时刻的采样，
+电流突变时结论自相矛盾。
+
+两套实现共用同一份驱动代码：
+
+| 文件 | 作用 |
+|---|---|
+| `afe_bq769.c` | 真驱动：CRC 帧、寄存器读写、14 位换算、NTC 查表、FET 位操作 |
+| `afe_sim.c` | BQ769x0 寄存器模型，替掉物理总线，让上面的代码在 PC 上被完整执行 |
+
+板子到位只需换掉 `bms_i2c_t.xfer` 的实现——STM32 上是 `HAL_I2C_Mem_Read`，
+Linux 上是 `I2C_RDWR`——驱动层不重写。
+
+### 帧格式
+
+BQ769x0 的每个字节都带 CRC8（SMBus PEC：多项式 0x07、初值 0x00、不反转、不异或）：
+
+```
+写： tx = [reg, data, crc]              crc = CRC8(0x10, reg, data)
+读： tx = [reg]
+     rx = [data0, crc0, data1, crc1, …]  crc_i = CRC8(0x11, data0 … data_i)
+```
+
+读的时候数据与校验码交替出现，按字节数去取会拿到一半校验码。
+校验是累积的：只验第一个字节会在多字节读时漏掉后面的位翻转。
+
+### 校准值不写死
+
+ADC 的增益逐片不同，存在芯片的只读寄存器里，典型 378 µV/LSB：
+
+```
+gain_uv = 365 + (ADCGAIN1[3:2] << 3 | ADCGAIN2[7:5])
+```
+
+写死 378 会让每节电压差几 mV。LFP 平台期 70 mV 覆盖 40% 容量，
+几 mV 的偏差直接吃掉几个百分点的 SOC。
+
+### 硬件保护与软件保护的分工
+
+| | 判据 | 速度 | 特点 |
+|---|---|---|---|
+| AFE 比较器 | 固定阈值，寄存器配置 | 微秒级 | 软件死机仍然有效，但只有阈值 |
+| 保护状态机 | 双路滤波 + 迟滞 | 毫秒级 | 能看趋势、能恢复，依赖软件运行 |
+
+两者是独立的两条路径，AFE 的故障位通过 `BMS_AFE_F_*` 上报，不与软件状态机合并。
+
+### 边界
+
+驱动按芯片手册与量纲自洽性实现，**尚未在真实芯片上验证**。
+换板子后需要核对两处：OV/UV 阈值的对齐方式（8 位阈值对应 14 位读数的高 8 位），
+以及分流电阻的实际阻值（`shunt_mohm` 默认 5 mΩ）。
+
 ## CAN 上报
 
 `0x200` PackData，100ms 周期，字段定义见 can-node 的 `docs/can_matrix.dbc`：
@@ -193,7 +271,7 @@ candump 实测：  vcan0  200   [8]  C2 10 00 00 50 41 00 00
 
 ```bash
 make                # 编译 node 与全部测试
-make test           # 121 项断言
+make test           # 179 项断言
 ./node --if vcan0   # 在 vcan0 上跑 30 秒完整生命周期
 ```
 
@@ -203,7 +281,7 @@ make test           # 121 项断言
 sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
 ```
 
-`make test` 共 121 项：
+`make test` 共 179 项：
 
 | 套件 | 覆盖 |
 |---|---|
@@ -211,6 +289,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 | `bms_soc_test` | 27 项：积分精度、钳位、OCV 修正三个门槛、无修正时的漂移 |
 | `bms_protect_test` | 43 项：四条迁移路径、迟滞、双路、过流分方向、温度上下限、告警阻塞恢复 |
 | `bms_dtc_test` | 36 项：六个保护位逐个映射、无孤儿码、告警不入库、两循环确认、老化清除 |
+| `afe_test` | 58 项：CRC 标准向量、出厂校准读取、电压/整包/电流/温度换算、FET 位不误伤、CRC 错帧拒绝、器件无应答 |
 
 ## 演示输出
 
@@ -234,6 +313,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 
 ```
 src/bms/          业务层：滤波、SOC、保护、故障码映射、类型
+src/afe/          采样层：AFE 接口、BQ769x0 驱动、寄存器模型
 src/app/          bms_node.c 主循环
 src/can/          协议栈（来自 can-node）+ DBC 生成的编解码
 src/net/          ISO-TP（同上）
@@ -244,10 +324,11 @@ tools/            sync_stack.sh 协议栈同步脚本
 
 ## 已知限制
 
-- **采样源是场景脚本**，不是真实 ADC。硬件到位后替换 `scene_sample()` 即可，其余不动
-- **参数不持久化**：`0x2E` 写入的阈值掉电丢失
+- **主循环仍用场景脚本采样**：AFE 层已实现并有完整单元测试，但 `bms_node.c` 尚未切换到它，
+  切换后需要重新标定保护阈值。硬件到位前保持现状，避免演示行为变化
+- **AFE 驱动未在真实芯片上验证**，见上文「边界」
+- **参数不持久化**：`0x2E` 写入的阈值掉电丢失，SOC 与故障循环号同样不跨复位
 - **无 SOH 估算**：`Q_rated` 固定，老化后 SOC 会偏
-- **单体电压未采集**：目前只有包级电压，单体均衡与单体过压保护需要专用采样芯片（如 BQ769x0）
 - **无看门狗**：目标板需要独立看门狗 + 主循环喂狗
 - **Bootloader 未接入**：can-node 有双区 Bootloader，本节点尚未对接
 

@@ -1,0 +1,80 @@
+/*
+ * bms_afe.h —— AFE（模拟前端）抽象层
+ *
+ * AFE 是电芯组与 MCU 之间的那一层。电芯串联后端电压可达几十伏，
+ * MCU 的 ADC 量程只有 0–3.3 V，中间必须有人把每节电压搬到可测范围，
+ * 同时把电流（分流电阻压差）与温度（NTC 分压）也采下来，
+ * 并用比较器直接驱动充放电 FET —— 软件死机时保护仍然有效。
+ *
+ * 抽象的意义：业务层（SOC / 保护状态机 / CAN 上报）只认物理量。
+ * 换 AFE 型号只换 ops 表，bms_soc.c / bms_protect.c 一行不动；
+ * 没有硬件时用 afe_sim 的寄存器模型顶上，测的还是同一份驱动代码。
+ */
+#ifndef BMS_AFE_H
+#define BMS_AFE_H
+
+#include <stdint.h>
+
+/* 单个 AFE 能接的最大串数，BQ76940 是 15 串，留一点余量 */
+#define BMS_AFE_MAX_CELLS 16
+
+/* 返回码 */
+#define BMS_AFE_OK        0
+#define BMS_AFE_E_ARG    (-1)   /* 参数或状态不合法 */
+#define BMS_AFE_E_IO     (-2)   /* 传输层失败：NACK、超时、器件未上电 */
+#define BMS_AFE_E_CRC    (-3)   /* 帧 CRC 校验失败 */
+#define BMS_AFE_E_RANGE  (-4)   /* 读数超出可解释范围 */
+
+/*
+ * SYS_STAT 故障位，与 BQ769x0 的寄存器位一一对应。
+ * 这是 AFE 硬件自己判出来的，和 bms_protect 的软件状态机是两条独立的判据：
+ * 软件判得慢但能看趋势，硬件判得快但只有阈值。
+ */
+#define BMS_AFE_F_OCD     0x0001u   /* 放电过流 */
+#define BMS_AFE_F_SCD     0x0002u   /* 放电短路 */
+#define BMS_AFE_F_OV      0x0004u   /* 单体过压 */
+#define BMS_AFE_F_UV      0x0008u   /* 单体欠压 */
+#define BMS_AFE_F_ALERT   0x0010u   /* ALERT 引脚置位 */
+#define BMS_AFE_F_XREADY  0x0020u   /* 器件未就绪 */
+#define BMS_AFE_F_WAKE    0x0040u   /* 被唤醒 */
+#define BMS_AFE_F_CC_RDY  0x0080u   /* 库伦计数待读 */
+
+/* 一次完整采样的结果 */
+typedef struct
+{
+    uint8_t  cells;                       /* 本帧有效的串数 */
+    uint16_t cell_mv[BMS_AFE_MAX_CELLS];  /* 每节电压，mV */
+    uint32_t pack_mv;                     /* 整包电压，mV */
+    int32_t  current_ma;                  /* 充电为正、放电为负，mA */
+    int16_t  temp_dc;                     /* 温度，0.1 ℃ */
+    uint16_t faults;                      /* BMS_AFE_F_* 位或 */
+} bms_afe_sample_t;
+
+/*
+ * AFE 操作表。ctx 由实现自己解释，业务层不关心。
+ *
+ * read 一次把电压、电流、温度、故障位全取回来：分多次取会让
+ * 同一次保护判断用上不同时刻的采样，电流突变时结论会自相矛盾。
+ */
+typedef struct
+{
+    int (*init)(void *ctx);
+    int (*read)(void *ctx, bms_afe_sample_t *out);
+    int (*set_fet)(void *ctx, int chg_on, int dsg_on);
+    int (*read_faults)(void *ctx, uint16_t *bits);
+    int (*clear_faults)(void *ctx);
+} bms_afe_ops_t;
+
+typedef struct
+{
+    const bms_afe_ops_t *ops;
+    void *ctx;
+} bms_afe_t;
+
+int bms_afe_init(bms_afe_t *afe, const bms_afe_ops_t *ops, void *ctx);
+int bms_afe_read(bms_afe_t *afe, bms_afe_sample_t *out);
+int bms_afe_set_fet(bms_afe_t *afe, int chg_on, int dsg_on);
+int bms_afe_read_faults(bms_afe_t *afe, uint16_t *bits);
+int bms_afe_clear_faults(bms_afe_t *afe);
+
+#endif /* BMS_AFE_H */
