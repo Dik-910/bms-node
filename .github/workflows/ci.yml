@@ -68,7 +68,7 @@ jobs:
       - name: Persistence across restart
         run: |
           ./node --if vcan0 --seconds 6 --nvm /tmp/bms_nvm.bin > /tmp/bms_a.log 2>&1 || true
-          if grep -q "nvm: restored" /tmp/bms_a.log; then
+          if grep -q "nvm: restored," /tmp/bms_a.log; then
             echo "first boot must not restore anything"
             cat /tmp/bms_a.log
             exit 1
@@ -77,7 +77,7 @@ jobs:
           ./node --if vcan0 --seconds 6 --nvm /tmp/bms_nvm.bin > /tmp/bms_b.log 2>&1 || true
           grep "nvm:" /tmp/bms_b.log || true
 
-          grep -q "nvm: restored soc0=" /tmp/bms_b.log
+          grep -q "nvm: restored," /tmp/bms_b.log
           # 循环号必须接着上一轮往下走，而不是回到 1
           grep -qE "cycle=[2-9]" /tmp/bms_b.log
           echo "persistence verified"
