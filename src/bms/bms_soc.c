@@ -72,6 +72,95 @@ int32_t bms_ocv_lookup(uint32_t cell_mv)
     return g_ocv[OCV_POINTS - 1].permille;
 }
 
+/* ---------------- 温度特性 ---------------- */
+
+/*
+ * 磷酸铁锂的温度特性，两条曲线都是千分比。
+ *
+ * 这两张表是**材料特性近似值**，不是实测标定 —— 与 OCV 表同级别的工程假设。
+ * 真实项目里它们来自电芯厂的规格书或自建的 HPPC 测试数据；
+ * 这里给出的形状是业界共识（低温容量衰减比效率衰减更陡），数值量级有据。
+ */
+typedef struct
+{
+    int16_t  dc;        /* 0.1 ℃ */
+    uint16_t permille;
+} temp_point_t;
+
+/* 可用容量系数：-20℃ 约剩 70%，这是 LFP 的典型值 */
+static const temp_point_t g_cap_derate[] =
+{
+    {-300,  650},
+    {-200,  700},
+    {-100,  820},
+    {   0,  930},
+    { 100,  970},
+    { 250, 1000},
+};
+
+/* 充电库仑效率：低温副反应增多，充进去的电荷有一部分不变成电量 */
+static const temp_point_t g_chg_eff[] =
+{
+    {-300,  820},
+    {-200,  850},
+    {-100,  900},
+    {   0,  950},
+    { 100,  980},
+    { 250, 1000},
+};
+
+#define TEMP_POINTS(t) ((int)(sizeof(t) / sizeof((t)[0])))
+
+/* 在温度曲线上线性插值，超出两端按端点饱和 */
+static uint16_t curve_lookup(const temp_point_t *pts, int n, int16_t dc)
+{
+    if (dc <= pts[0].dc)
+        return pts[0].permille;
+
+    if (dc >= pts[n - 1].dc)
+        return pts[n - 1].permille;
+
+    for (int i = 1; i < n; i++)
+    {
+        if (dc > pts[i].dc)
+            continue;
+
+        {
+            int32_t span_dc = (int32_t)pts[i].dc - pts[i - 1].dc;
+            int32_t span_p  = (int32_t)pts[i].permille - pts[i - 1].permille;
+
+            return (uint16_t)(pts[i - 1].permille +
+                              ((int32_t)dc - pts[i - 1].dc) * span_p / span_dc);
+        }
+    }
+
+    return pts[n - 1].permille;
+}
+
+/*
+ * 电荷权重，Q10 定点（1024 = 1.0）。
+ *
+ *   w = η(T) / k(T)
+ *
+ * 放电时 η 取 1：放电不存在「充进去的电荷有一部分被副反应吃掉」这回事，
+ * 只是可用容量变少，那一半已经由 k(T) 表达。
+ *
+ * 用 Q10 而不是千分比，是为了让常温下权重恰好等于 1024，
+ * 加权运算退化成一次右移，不会给常温工况引入任何舍入误差。
+ */
+static uint16_t charge_weight_q10(int16_t temp_dc, int32_t current_ma)
+{
+    uint32_t cap = curve_lookup(g_cap_derate, TEMP_POINTS(g_cap_derate), temp_dc);
+    uint32_t eta = (current_ma > 0)
+                   ? curve_lookup(g_chg_eff, TEMP_POINTS(g_chg_eff), temp_dc)
+                   : 1000u;
+
+    if (cap == 0)
+        cap = 1000u;
+
+    return (uint16_t)((eta * 1024u + cap / 2u) / cap);
+}
+
 void bms_soc_default_cfg(bms_soc_cfg_t *cfg)
 {
     if (cfg == 0)
@@ -82,6 +171,9 @@ void bms_soc_default_cfg(bms_soc_cfg_t *cfg)
     cfg->min_interval_ms = 600000u;      /* 10 分钟 */
     cfg->temp_min_dc     = 0;            /* 0℃ */
     cfg->temp_max_dc     = 450;          /* 45℃ */
+
+    cfg->cold_dc         = 100;          /* 10℃ 以下按低温对待 */
+    cfg->cold_rest_scale = 3;            /* 静置时间要求 ×3 */
 }
 
 void bms_soc_init(bms_soc_t *s, const bms_soc_cfg_t *cfg,
@@ -139,13 +231,35 @@ static int32_t soc_compute(const bms_soc_t *s)
 void bms_soc_step(bms_soc_t *s, int32_t current_ma, uint32_t pack_mv,
                   int16_t temp_dc, uint32_t dt_ms)
 {
-    int32_t abs_i;
+    int32_t  abs_i;
+    uint32_t need_rest;
 
     if (s == 0 || dt_ms == 0)
         return;
 
-    /* 1. 安时积分：充电为正，SOC 增加 */
-    s->charge_ma_ms += (int64_t)current_ma * (int64_t)dt_ms;
+    /*
+     * 1. 安时积分：充电为正，SOC 增加。
+     *
+     * 温度通过权重进入，分母 Q 不动。常温下 weight 恰为 1024，
+     * 走的是移位而不是除法，与没有温度修正时的结果逐位一致。
+     */
+    {
+        int64_t delta = (int64_t)current_ma * (int64_t)dt_ms;
+        uint16_t w = charge_weight_q10(temp_dc, current_ma);
+
+        if (w != 1024u)
+        {
+            int64_t scaled = delta * (int64_t)w;
+
+            /* 四舍五入到最近整数；负数要按绝对值处理，否则会朝 -∞ 偏 */
+            if (scaled >= 0)
+                delta = (scaled + 512) >> 10;
+            else
+                delta = -((-scaled + 512) >> 10);
+        }
+
+        s->charge_ma_ms += delta;
+    }
 
     /* 2. 静置计时 */
     abs_i = (current_ma < 0) ? -current_ma : current_ma;
@@ -162,8 +276,21 @@ void bms_soc_step(bms_soc_t *s, int32_t current_ma, uint32_t pack_mv,
     if (s->since_fix_ms < 0xFFFFFFFFu - dt_ms)
         s->since_fix_ms += dt_ms;
 
+    /*
+     * 低温下极化消退慢，按常温门槛判会拿到还带极化的端电压。
+     * 温度回升时要求自动恢复常温值 —— 这里用当前温度算，不做记忆。
+     */
+    need_rest = s->cfg.rest_time_ms;
+    if (temp_dc <= s->cfg.cold_dc && s->cfg.cold_rest_scale > 1u)
+    {
+        uint32_t scaled = need_rest * s->cfg.cold_rest_scale;
+
+        need_rest = (scaled / s->cfg.cold_rest_scale == s->cfg.rest_time_ms)
+                    ? scaled : 0xFFFFFFFFu;   /* 溢出就当成「等不到」 */
+    }
+
     /* 3. OCV 修正：三个条件缺一不可 */
-    if (s->rest_ms >= s->cfg.rest_time_ms &&
+    if (s->rest_ms >= need_rest &&
         s->since_fix_ms >= s->cfg.min_interval_ms &&
         temp_dc >= s->cfg.temp_min_dc &&
         temp_dc <= s->cfg.temp_max_dc)

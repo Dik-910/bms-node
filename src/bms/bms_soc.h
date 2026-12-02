@@ -1,5 +1,5 @@
 /*
- * bms_soc.h —— SOC 估算（安时积分 + OCV 静置修正）
+ * bms_soc.h —— SOC 估算（安时积分 + OCV 静置修正 + 温度修正）
  *
  * 对应 docs/design.md 第 3 节，但**符号约定与文档原文不一致，以代码为准**：
  *
@@ -20,6 +20,15 @@
  * 3. OCV 修正的三个条件（docs/design.md）：
  *    静置够久 + 距上次修正够久 + 温度在表有效范围内。
  *    三条缺一不可 —— 少任何一条，都会在某些工况下用不可信的 OCV 覆盖积分值。
+ *
+ * 4. 温度进入积分的方式是「给每一步的电荷加权」，不改分母：
+ *      Δcharge = η(T) / k(T) · I · Δt
+ *    k(T) 是可用容量系数、η(T) 是充电库仑效率。这样温度变化时 SOC 不会跳变
+ *    —— 若改成 SOC = ∫I dt /(Q·k(T))，环境温度一降 SOC 就会凭空上涨，
+ *    而电池里的电量根本没变。
+ *
+ *    低温下同样的安时数对应更大的 SOC 变化，物理含义是「可用窗口变窄了」，
+ *    这正是容量折减应有的表现。
  */
 #ifndef BMS_SOC_H
 #define BMS_SOC_H
@@ -35,6 +44,15 @@ typedef struct
     uint32_t min_interval_ms;   /* 两次修正的最小间隔 */
     int16_t  temp_min_dc;       /* OCV 表有效温度下限，0.1℃ */
     int16_t  temp_max_dc;       /* 上限 */
+
+    /*
+     * 低温静置要求。温度不高于 cold_dc 时，静置时间门槛乘以 cold_rest_scale。
+     *
+     * 低温下极化消退慢，电压弛豫到开路要更久。按常温的 5 分钟判，
+     * 低温时拿到的还是带极化的端电压，查表结果会系统性偏高。
+     */
+    int16_t  cold_dc;
+    uint16_t cold_rest_scale;
 } bms_soc_cfg_t;
 
 typedef struct

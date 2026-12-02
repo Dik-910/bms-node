@@ -25,6 +25,14 @@ static void check(int cond, const char *what, long got, long want)
 
 #define PACK_MV_3300  (13 * 3300)   /* 单节 3.30V，查表对应 SOC 500 */
 
+/* 推进 n 步，省得每个用例都写循环 */
+static void run(bms_soc_t *s, int32_t ma, uint32_t pack_mv,
+                int16_t temp_dc, uint32_t dt_ms, int n)
+{
+    for (int i = 0; i < n; i++)
+        bms_soc_step(s, ma, pack_mv, temp_dc, dt_ms);
+}
+
 static void test_ocv_table(void)
 {
     printf("\nOCV table\n");
@@ -233,6 +241,125 @@ static void test_drift_without_correction(void)
     }
 }
 
+/*
+ * 低温工况：同样的安时数，掉的百分点不一样。
+ *
+ * 25℃ 下 10 A 放 1 小时正好掉 100‰（100 Ah 的 10%）。
+ * 低温时可用窗口变窄，1 Ah 占的比例更大，摔得更多。
+ * -20℃ 的容量系数取 0.70，理论上 100/0.70 ≈ 143‰。
+ */
+static void test_low_temp_discharge(void)
+{
+    bms_soc_t s;
+    bms_soc_cfg_t cfg;
+    long warm_drop;
+    long cold_drop;
+
+    printf("\nDischarge at low temperature\n");
+
+    bms_soc_default_cfg(&cfg);
+    cfg.rest_time_ms = 300000;
+
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+    run(&s, -10000, PACK_MV_3300, 250, 1000, 3600);
+    warm_drop = 500 - bms_soc_get(&s);
+
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+    run(&s, -10000, PACK_MV_3300, -200, 1000, 3600);
+    cold_drop = 500 - bms_soc_get(&s);
+
+    check(warm_drop == 100, "10 Ah at 25 C drops 100", warm_drop, 100);
+    check(cold_drop >= 138 && cold_drop <= 146,
+          "-20 C drops ~143 (capacity 0.70)", cold_drop, 143);
+
+    /* 曲线在 -30℃ 触底，再往下不会更狠，但也不该回退 */
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+    run(&s, -10000, PACK_MV_3300, -400, 1000, 3600);
+    check(500 - bms_soc_get(&s) > cold_drop, "curve saturates below -30 C",
+          500 - bms_soc_get(&s), cold_drop);
+}
+
+/*
+ * 低温充电：容量折减把涨幅放大，库仑效率又把它拉回来。
+ * 0.85/0.70 ≈ 1.21，明显小于放电的 1.43 —— 这就是「低温充得慢」。
+ */
+static void test_low_temp_charge(void)
+{
+    bms_soc_t s;
+    bms_soc_cfg_t cfg;
+    long warm_gain;
+    long cold_gain;
+
+    printf("\nCharge at low temperature\n");
+
+    bms_soc_default_cfg(&cfg);
+
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+    run(&s, 10000, PACK_MV_3300, 250, 1000, 3600);
+    warm_gain = bms_soc_get(&s) - 500;
+
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+    run(&s, 10000, PACK_MV_3300, -200, 1000, 3600);
+    cold_gain = bms_soc_get(&s) - 500;
+
+    check(warm_gain == 100, "10 Ah at 25 C adds 100", warm_gain, 100);
+    check(cold_gain >= 118 && cold_gain <= 125,
+          "-20 C charge gain ~121", cold_gain, 121);
+    check(cold_gain < 143, "efficiency tempers the capacity effect",
+          cold_gain, 143);
+}
+
+/*
+ * 温度骤降而电流为零时，SOC 必须原地不动。
+ *
+ * 把容量折减写进分母（SOC = ∫I dt /(Q·k(T))）是这一步最容易犯的错：
+ * 那样环境温度一降，SOC 就会凭空从 500 涨到 714，而电池里的电量一点没变。
+ */
+static void test_temp_step_no_jump(void)
+{
+    bms_soc_t s;
+    bms_soc_cfg_t cfg;
+
+    printf("\nTemperature step with no current\n");
+
+    bms_soc_default_cfg(&cfg);
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+
+    run(&s, 0, PACK_MV_3300, 250, 10, 1000);      /* 10 秒，远不到修正门槛 */
+    check(bms_soc_get(&s) == 500, "still 500 at 25 C", bms_soc_get(&s), 500);
+
+    run(&s, 0, PACK_MV_3300, -200, 10, 1000);     /* 温度骤降，无电流 */
+    check(bms_soc_get(&s) == 500, "no jump when temperature drops",
+          bms_soc_get(&s), 500);
+}
+
+/*
+ * 低温下电压弛豫慢，常温那套 5 分钟门槛不适用。
+ */
+static void test_cold_rest_requirement(void)
+{
+    bms_soc_t s;
+    bms_soc_cfg_t cfg;
+
+    printf("\nLonger rest required when cold\n");
+
+    bms_soc_default_cfg(&cfg);
+
+    /* 5℃：门槛 5 分钟 × 3 = 15 分钟 */
+    bms_soc_init(&s, &cfg, 100000, 13, 800);
+    run(&s, 0, PACK_MV_3300, 50, 10000, 30);      /* 5 分钟 */
+    check(s.corrections == 0, "5 min is not enough at 5 C", s.corrections, 0);
+
+    run(&s, 0, PACK_MV_3300, 50, 10000, 60);      /* 再 10 分钟 */
+    check(s.corrections == 1, "15 min is enough at 5 C", s.corrections, 1);
+    check(bms_soc_get(&s) == 500, "corrected to 500", bms_soc_get(&s), 500);
+
+    /* 同样的 5 分钟在 25℃ 下够用，说明差异确实来自温度 */
+    bms_soc_init(&s, &cfg, 100000, 13, 800);
+    run(&s, 0, PACK_MV_3300, 250, 10000, 30);
+    check(s.corrections == 1, "5 min is enough at 25 C", s.corrections, 1);
+}
+
 int main(void)
 {
     printf("=== bms_soc_test ===\n");
@@ -243,6 +370,10 @@ int main(void)
     test_ocv_correction_happy();
     test_ocv_correction_gated();
     test_drift_without_correction();
+    test_low_temp_discharge();
+    test_low_temp_charge();
+    test_temp_step_no_jump();
+    test_cold_rest_requirement();
 
     printf("\nResult: %d checks, %d failed\n", g_total, g_fail);
     return g_fail == 0 ? 0 : 1;
