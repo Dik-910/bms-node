@@ -4,8 +4,24 @@ CC      ?= gcc
 # 命令行覆盖 CFLAGS（例如 CI 的 -Werror 严格重编译）时，include 不会跟着丢，
 # 新增目录也只需要改 INC 一处。
 CFLAGS  ?= -std=c99 -Wall -Wextra
+
+# FreeRTOS 内核（POSIX 移植）。放在 thirdparty 下不参与业务层编译，
+# 只有调度相关的两个文件会 include 它。
+RTOS    := thirdparty/freertos
+KERNEL  := $(RTOS)/tasks.c $(RTOS)/queue.c $(RTOS)/list.c \
+           $(RTOS)/port/port.c $(RTOS)/utils/wait_for_event.c \
+           $(RTOS)/memmang/heap_4.c
+
 INC     := -I. -Isrc/bms -Isrc/afe -Isrc/can -Isrc/can/generated \
-           -Isrc/net -Isrc/uds -Isrc/app -Isrc/nvm -Isrc/util
+           -Isrc/net -Isrc/uds -Isrc/app -Isrc/nvm -Isrc/util \
+           -I$(RTOS) -I$(RTOS)/include -I$(RTOS)/port
+
+# 编译期宏。**不要写进 CFLAGS**：CI 用命令行 CFLAGS 覆盖，新增的宏会一起丢
+# （include 路径踩过同一个坑，见 docs/design.md 第 5 节）。
+# FreeRTOS 的 POSIX 移植用了 robust mutex 与 clock_gettime，需要放宽到 GNU 扩展。
+# 用空值形式：port.c 自己也 #define _GNU_SOURCE（无值），
+# 带值的 -D 会触发 "redefined" 警告，在 -Werror 下直接失败。
+DEFS    := -D_GNU_SOURCE=
 
 .PHONY: all test clean
 
@@ -60,8 +76,9 @@ STACK_SRC := src/can/can_driver.c src/can/can_driver_socketcan.c \
              src/uds/dtc.c src/util/crc32.c
 
 node: src/app/bms_node.c src/app/bms_persist.c \
+      src/app/bms_sched.c src/app/bms_freertos_hooks.c $(KERNEL) \
       src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_soh.c \
       src/bms/bms_protect.c src/bms/bms_dtc.c src/bms/bms_balance.c \
       src/afe/afe_bq769.c src/afe/afe_sim.c \
       src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
-	$(CC) $(CFLAGS) $(INC) $^ -o $@
+	$(CC) $(CFLAGS) $(DEFS) $(INC) $^ -o $@ -lpthread

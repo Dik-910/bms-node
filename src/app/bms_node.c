@@ -25,6 +25,7 @@
 #include "afe_bq769.h"
 #include "afe_sim.h"
 #include "bms_afe.h"
+#include "bms_app.h"
 #include "bms_balance.h"
 #include "bms_dtc.h"
 #include "bms_filter.h"
@@ -33,6 +34,11 @@
 #include "bms_soc.h"
 #include "bms_soh.h"
 #include "bms_types.h"
+
+#include "FreeRTOS.h"
+#include "semphr.h"
+
+#include "bms_sched.h"
 
 #include "can_driver.h"
 #include "can_driver_socketcan.h"
@@ -68,6 +74,35 @@ static uint16_t g_cell_max;
 /* 最近一次采到的各节电压，均衡策略的输入 */
 static uint16_t g_cell_mv[BMS_AFE_MAX_CELLS];
 static uint8_t  g_cells;
+
+/*
+ * 采样任务产出的快照。协议侧只读它，不直接读算法状态 ——
+ * 「谁写谁读」因此是明确的，加锁的地方也只有一处。
+ */
+typedef struct
+{
+    uint32_t pack_mv;
+    int32_t  current_ma;
+    int16_t  temp_dc;
+    int32_t  soc;
+    int32_t  soh;
+    uint32_t efc;
+    uint32_t throughput_mah;
+    uint16_t prot_state;
+    uint16_t prot_faults;
+    uint16_t cell_min;
+    uint16_t cell_max;
+    uint16_t bal_mask;
+    uint32_t corrections;
+    uint8_t  n_cells;
+    uint16_t cells[BMS_AFE_MAX_CELLS];
+} app_state_t;
+
+static void snap_get(app_state_t *out);
+
+/* 写在前面：0x0201 的写处理也要用它，那个函数在快照实现之前 */
+static app_state_t       g_snap;
+static SemaphoreHandle_t g_snap_lock;
 
 typedef struct
 {
@@ -221,8 +256,12 @@ static bms_sample_t scene_sample(uint64_t elapsed_ms)
 
 static int read_cell_mv(uint8_t *out, uint8_t *len)
 {
-    out[0] = (uint8_t)(g_filt.pack_mv >> 8);
-    out[1] = (uint8_t)(g_filt.pack_mv & 0xFF);
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = (uint8_t)(s.pack_mv >> 8);
+    out[1] = (uint8_t)(s.pack_mv & 0xFF);
     *len = 2;
     return 0;
 }
@@ -230,7 +269,11 @@ static int read_cell_mv(uint8_t *out, uint8_t *len)
 static int read_current(uint8_t *out, uint8_t *len)
 {
     /* int32，大端：ISO 14229 规定 UDS 报文用大端 */
-    int32_t v = g_filt.current_ma;
+    app_state_t s;
+    int32_t v;
+
+    snap_get(&s);
+    v = s.current_ma;
 
     out[0] = (uint8_t)((v >> 24) & 0xFF);
     out[1] = (uint8_t)((v >> 16) & 0xFF);
@@ -242,7 +285,11 @@ static int read_current(uint8_t *out, uint8_t *len)
 
 static int read_temp(uint8_t *out, uint8_t *len)
 {
-    int16_t v = g_filt.temp_dc;
+    app_state_t s;
+    int16_t v;
+
+    snap_get(&s);
+    v = s.temp_dc;
 
     out[0] = (uint8_t)((v >> 8) & 0xFF);
     out[1] = (uint8_t)(v & 0xFF);
@@ -252,7 +299,11 @@ static int read_temp(uint8_t *out, uint8_t *len)
 
 static int read_soc(uint8_t *out, uint8_t *len)
 {
-    int32_t v = bms_soc_get(&g_soc);
+    app_state_t s;
+    int32_t v;
+
+    snap_get(&s);
+    v = s.soc;
 
     out[0] = (uint8_t)((v >> 8) & 0xFF);
     out[1] = (uint8_t)(v & 0xFF);
@@ -263,7 +314,11 @@ static int read_soc(uint8_t *out, uint8_t *len)
 /* 0x0108：SOH 千分比。没学到之前报 1000（未知按满值，不报 0） */
 static int read_soh(uint8_t *out, uint8_t *len)
 {
-    int32_t v = bms_soh_get(&g_soh);
+    app_state_t s;
+    int32_t v;
+
+    snap_get(&s);
+    v = s.soh;
 
     out[0] = (uint8_t)((v >> 8) & 0xFF);
     out[1] = (uint8_t)(v & 0xFF);
@@ -274,16 +329,24 @@ static int read_soh(uint8_t *out, uint8_t *len)
 /* 0x010A / 0x010B：单体最低 / 最高电压。场景源只有包级量时返回 0 */
 static int read_cell_min(uint8_t *out, uint8_t *len)
 {
-    out[0] = (uint8_t)(g_cell_min >> 8);
-    out[1] = (uint8_t)(g_cell_min & 0xFF);
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = (uint8_t)(s.cell_min >> 8);
+    out[1] = (uint8_t)(s.cell_min & 0xFF);
     *len = 2;
     return 0;
 }
 
 static int read_cell_max(uint8_t *out, uint8_t *len)
 {
-    out[0] = (uint8_t)(g_cell_max >> 8);
-    out[1] = (uint8_t)(g_cell_max & 0xFF);
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = (uint8_t)(s.cell_max >> 8);
+    out[1] = (uint8_t)(s.cell_max & 0xFF);
     *len = 2;
     return 0;
 }
@@ -324,8 +387,12 @@ static int write_ship_command(const uint8_t *in, uint8_t len)
 /* 0x010C：均衡掩码，bit i = 第 i+1 节 */
 static int read_balance_mask(uint8_t *out, uint8_t *len)
 {
-    out[0] = (uint8_t)(g_bal.mask >> 8);
-    out[1] = (uint8_t)(g_bal.mask & 0xFF);
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = (uint8_t)(s.bal_mask >> 8);
+    out[1] = (uint8_t)(s.bal_mask & 0xFF);
     *len = 2;
     return 0;
 }
@@ -333,7 +400,11 @@ static int read_balance_mask(uint8_t *out, uint8_t *len)
 /* 0x0109：等效全循环 ×1000，4 字节大端。1000 表示 1.0 个循环 */
 static int read_efc(uint8_t *out, uint8_t *len)
 {
-    uint32_t v = bms_soh_efc_milli(&g_soh);
+    app_state_t s;
+    uint32_t v;
+
+    snap_get(&s);
+    v = s.efc;
 
     out[0] = (uint8_t)((v >> 24) & 0xFF);
     out[1] = (uint8_t)((v >> 16) & 0xFF);
@@ -345,14 +416,22 @@ static int read_efc(uint8_t *out, uint8_t *len)
 
 static int read_prot_state(uint8_t *out, uint8_t *len)
 {
-    out[0] = (uint8_t)bms_prot_state(&g_prot);
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = (uint8_t)s.prot_state;
     *len = 1;
     return 0;
 }
 
 static int read_faults(uint8_t *out, uint8_t *len)
 {
-    uint16_t f = bms_prot_faults(&g_prot);
+    app_state_t s;
+    uint16_t f;
+
+    snap_get(&s);
+    f = s.prot_faults;
 
     out[0] = (uint8_t)(f >> 8);
     out[1] = (uint8_t)(f & 0xFF);
@@ -423,8 +502,15 @@ static int write_ov_threshold(const uint8_t *in, uint8_t len)
         }
     }
 
+    /* 改的是采样任务正在读的配置，用同一把锁，避免读到写了一半的状态 */
+    if (g_snap_lock != 0)
+        xSemaphoreTake(g_snap_lock, portMAX_DELAY);
+
     g_ov_prot_mv = v;
     g_prot.cfg.ov_prot_mv = v;
+
+    if (g_snap_lock != 0)
+        xSemaphoreGive(g_snap_lock);
 
     printf("[bms] OV protection threshold updated to %u mV\n", (unsigned)v);
     fflush(stdout);
@@ -473,6 +559,100 @@ static void on_signal(int sig)
     g_stop = 1;
 }
 
+
+
+/* ---------- 调度相关的共享状态 ---------- */
+
+/*
+ * IO 对象。指向 main 里的局部变量，两种调度器都通过它访问总线与协议栈。
+ * 存指针而不是复制结构体：can_driver_t 里有 fd，复制会变成两边各关一次。
+ */
+typedef struct
+{
+    can_driver_t *can;
+    isotp_t      *tp;
+    uds_server_t *srv;
+    uint8_t      *req;
+    uint8_t      *resp;
+} app_io_t;
+
+static app_io_t g_io;
+
+static uint64_t g_t0;
+static int      g_seconds;
+
+static uint64_t g_last_sample;
+static uint64_t g_last_tx;
+static uint64_t g_last_log;
+static uint64_t g_last_flush;
+static uint64_t g_last_balance;
+static int      g_last_state = -1;
+
+/*
+ * 发布快照。采样任务是唯一写者，其余任务只读 —— 争用只可能出现在读这一侧，
+ * 临界区只有十几条赋值，不会拖慢 100 Hz 的时基。
+ *
+ * 为什么需要锁：SOC 的电荷累加是 int64，32 位 MCU 上读它不是原子的，
+ * 不加锁会读到「高 32 位是新的、低 32 位是旧的」这种中间态。
+ */
+static void snap_publish(void)
+{
+    if (g_snap_lock != 0)
+        xSemaphoreTake(g_snap_lock, portMAX_DELAY);
+
+    g_snap.pack_mv        = g_filt.pack_mv;
+    g_snap.current_ma     = g_filt.current_ma;
+    g_snap.temp_dc        = g_filt.temp_dc;
+    g_snap.soc            = bms_soc_get(&g_soc);
+    g_snap.soh            = bms_soh_get(&g_soh);
+    g_snap.efc            = bms_soh_efc_milli(&g_soh);
+    g_snap.throughput_mah = bms_soh_throughput_mah(&g_soh);
+    g_snap.prot_state     = (uint16_t)bms_prot_state(&g_prot);
+    g_snap.prot_faults    = bms_prot_faults(&g_prot);
+    g_snap.cell_min       = g_cell_min;
+    g_snap.cell_max       = g_cell_max;
+    g_snap.bal_mask       = g_bal.mask;
+    g_snap.corrections    = g_soc.corrections;
+    g_snap.n_cells        = g_cells;
+
+    for (int i = 0; i < (int)g_cells && i < BMS_AFE_MAX_CELLS; i++)
+        g_snap.cells[i] = g_cell_mv[i];
+
+    if (g_snap_lock != 0)
+        xSemaphoreGive(g_snap_lock);
+}
+
+static void snap_get(app_state_t *out)
+{
+    if (out == 0)
+        return;
+
+    if (g_snap_lock != 0)
+        xSemaphoreTake(g_snap_lock, portMAX_DELAY);
+
+    *out = g_snap;
+
+    if (g_snap_lock != 0)
+        xSemaphoreGive(g_snap_lock);
+}
+
+int bms_app_time_up(void)
+{
+    if (g_seconds <= 0)
+        return 0;
+
+    return (now_ms() - g_t0) / 1000u >= (uint64_t)g_seconds;
+}
+
+void bms_app_request_stop(void)
+{
+    g_stop = 1;
+}
+
+int bms_app_stopping(void)
+{
+    return g_stop != 0;
+}
 
 /* ---------- 采样源 ---------- */
 
@@ -571,6 +751,204 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
     return s;
 }
 
+
+/* ---------- 三个业务步骤（两种调度共用） ---------- */
+
+/*
+ * 采样：100 Hz。这是整个节点的时基 —— 保护判断、SOC 积分、故障上报
+ * 都挂在它上面，谁也不能让它漏拍。
+ */
+void bms_app_sample(void)
+{
+    uint64_t now = now_ms();
+    uint32_t dt;
+
+    if (now - g_last_sample < BMS_SAMPLE_PERIOD_MS)
+        return;
+
+    dt = (uint32_t)(now - g_last_sample);
+
+    g_raw = source_sample(&g_src, now - g_t0);
+
+    /* 三路独立滤波：电压慢变、电流快变、温度几乎不变 */
+    g_filt.pack_mv    = (uint32_t)bms_chan_push(&g_ch_mv, (int32_t)g_raw.pack_mv);
+    g_filt.current_ma = bms_chan_push(&g_ch_ma, g_raw.current_ma);
+    g_filt.temp_dc    = (int16_t)bms_chan_push(&g_ch_tc, g_raw.temp_dc);
+
+    /*
+     * SOC 用原始电流积分：滤波会引入滞后，积分不需要平滑。
+     * SOH 紧跟其后，并把「刚才是不是发生了 OCV 修正」告诉它 ——
+     * 容量学习只认 OCV 定死的端点。
+     */
+    {
+        uint32_t corr_before = g_soc.corrections;
+
+        bms_soc_step(&g_soc, g_raw.current_ma, g_raw.pack_mv, g_raw.temp_dc, dt);
+
+        bms_soh_step(&g_soh, g_raw.current_ma, bms_soc_get(&g_soc),
+                     g_soc.corrections != corr_before, dt);
+    }
+
+    bms_prot_step(&g_prot, &g_raw, &g_filt, dt);
+    bms_dtc_sync(&g_dtcs, g_prot.faults, (uint32_t)now);
+
+    snap_publish();
+
+    /*
+     * 状态变化是最有信息量的日志，必须放在 100 Hz 的采样里。
+     * 放到一秒一次的维护任务里，短于 1 秒的跳变就会被漏掉。
+     */
+    if (g_last_state != (int)g_prot.state)
+    {
+        printf("[bms] t=%5llums  state %d -> %d  faults=0x%04X relay=%s\n",
+               (unsigned long long)(now - g_t0), g_last_state, g_prot.state,
+               g_prot.faults,
+               bms_prot_relay(&g_prot) == BMS_RELAY_OPEN ? "OPEN" : "CLOSED");
+        fflush(stdout);
+        g_last_state = g_prot.state;
+    }
+
+    g_last_sample = now;
+}
+
+/*
+ * 通信：CAN 上报 100 ms，UDS 每次调用都轮询。
+ *
+ * 多帧响应这里会阻塞几十毫秒（等 FC、按 STmin 发帧）。这正是它必须
+ * 独立成一个任务的原因 —— 塞进采样任务会让保护判断漏拍。
+ */
+void bms_app_comm(void)
+{
+    uint64_t now = now_ms();
+
+    if (now - g_last_tx >= TX_PERIOD_MS)
+    {
+        struct can_matrix_pack_data_t msg;
+        uint8_t buf[8];
+        app_state_t st;
+
+        snap_get(&st);
+
+        memset(&msg, 0, sizeof(msg));
+        msg.pack_voltage = (uint16_t)(st.pack_mv / 10);
+        msg.pack_current = (int16_t)(st.current_ma / 10);
+        msg.soc = (uint8_t)(st.soc / 10);
+        msg.temp_max = (int8_t)((st.temp_dc / 10) + 40);
+        msg.prot_state = (uint8_t)st.prot_state;
+        msg.fault_code = (uint8_t)(st.prot_faults & 0xFF);
+
+        if (can_matrix_pack_data_pack(buf, &msg, sizeof(buf)) > 0)
+            send_frame(g_io.can, buf, 8);
+
+        g_last_tx = now;
+    }
+
+    isotp_poll(g_io.tp, g_io.can);
+
+    {
+        uint16_t len = 0;
+
+        if (isotp_recv(g_io.tp, g_io.req, 64, &len) == ISOTP_OK)
+        {
+            int rlen = uds_handle_request(g_io.srv, g_io.req, len, g_io.resp, 64);
+
+            if (rlen > 0)
+            {
+                isotp_send(g_io.tp, g_io.can, g_io.resp, (uint16_t)rlen);
+
+                /* 把响应推完再继续，否则下一次请求可能打断传输 */
+                for (int i = 0; i < 50 && isotp_tx_busy(g_io.tp); i++)
+                {
+                    isotp_poll(g_io.tp, g_io.can);
+                    usleep(500);
+                }
+            }
+        }
+    }
+
+    /* S3 会话计时需要推进 */
+    {
+        static uint64_t last_tick = 0;
+        uint64_t t = now_ms();
+
+        if (last_tick == 0)
+            last_tick = t;
+
+        uds_tick(g_io.srv, (uint32_t)(t - last_tick));
+        last_tick = t;
+    }
+}
+
+/* 维护：均衡、落盘、概要日志。都不着急，但一件也不能漏 */
+void bms_app_maint(void)
+{
+    uint64_t now = now_ms();
+    app_state_t st;
+
+    snap_get(&st);
+
+    if (now - g_last_log >= 1000)
+    {
+        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X\n",
+               (unsigned long long)(now - g_t0),
+               st.pack_mv, st.current_ma,
+               st.temp_dc / 10, (st.temp_dc < 0 ? -st.temp_dc : st.temp_dc) % 10,
+               st.soc, st.prot_state, st.prot_faults,
+               (unsigned)st.corrections, (unsigned)st.bal_mask);
+        fflush(stdout);
+        g_last_log = now;
+    }
+
+    if (now - g_last_balance >= 1000)
+    {
+        uint32_t dtb = (uint32_t)(now - g_last_balance);
+        uint16_t m = 0;
+
+        if (bms_prot_state(&g_prot) == 0 && st.n_cells > 0)
+        {
+            m = bms_balance_step(&g_bal, st.cells, st.n_cells,
+                                 st.current_ma, st.temp_dc, dtb);
+        }
+        else
+        {
+            bms_balance_off(&g_bal);
+        }
+
+        if (g_src.afe_mode)
+            (void)bms_afe_set_balance(&g_src.afe, m);
+
+        g_last_balance = now;
+    }
+
+    if (g_persist_ok && now - g_last_flush >= 1000)
+    {
+        bms_persist_flush(&g_persist, (uint32_t)now);
+        g_last_flush = now;
+    }
+}
+
+/*
+ * 单循环调度。保留它不是兼容旧代码，而是给 RTOS 版当对照：
+ * 同一套业务，两种调度，输出应当一致。
+ */
+static void app_run_loop(void)
+{
+    while (!g_stop)
+    {
+        if (bms_app_time_up())
+        {
+            g_stop = 1;
+            break;
+        }
+
+        bms_app_sample();
+        bms_app_comm();
+        bms_app_maint();
+
+        usleep(2000);
+    }
+}
+
 int main(int argc, char **argv)
 {
     can_socketcan_t sk;
@@ -589,9 +967,7 @@ int main(int argc, char **argv)
     int reset_nvm = 0;
     int afe_mode = 0;
     int ship_on_exit = 0;
-    uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0, last_flush = 0;
-    uint64_t last_balance = 0;
-    int last_state = -1;
+    int use_rtos = 1;
 
     for (int i = 1; i < argc; i++)
     {
@@ -607,6 +983,8 @@ int main(int argc, char **argv)
             afe_mode = (strcmp(argv[++i], "afe") == 0);
         else if (strcmp(argv[i], "--ship-on-exit") == 0)
             ship_on_exit = 1;
+        else if (strcmp(argv[i], "--sched") == 0 && i + 1 < argc)
+            use_rtos = (strcmp(argv[++i], "loop") != 0);
     }
 
     signal(SIGINT, on_signal);
@@ -743,12 +1121,36 @@ int main(int argc, char **argv)
         }
     }
 
-    t0 = now_ms();
-    last_sample = t0;
-    last_tx = t0;
-    last_log = t0;
-    last_flush = t0;
-    last_balance = t0;
+    /* 调度器通过 g_io 访问总线与协议栈；这些对象活在 main 的栈上，生命周期覆盖全程 */
+    g_io.can = &can;
+    g_io.tp = &tp;
+    g_io.srv = &srv;
+    g_io.req = req;
+    g_io.resp = resp;
+
+    g_t0 = now_ms();
+    g_seconds = seconds;
+
+    g_last_sample = g_t0;
+    g_last_tx = g_t0;
+    g_last_log = g_t0;
+    g_last_flush = g_t0;
+    g_last_balance = g_t0;
+    g_last_state = -1;
+
+    /* 快照锁。单循环下没有并发，不建也行；RTOS 下必须有 */
+    if (use_rtos)
+    {
+        g_snap_lock = xSemaphoreCreateMutex();
+
+        if (g_snap_lock == 0)
+        {
+            printf("[bms] cannot create state mutex\n");
+            return 1;
+        }
+
+        snap_publish();
+    }
 
     printf("[bms] listening on %s, req=0x%03X rsp=0x%03X, %d s\n",
            ifname, ID_REQUEST, ID_RESPONSE, seconds);
@@ -756,169 +1158,20 @@ int main(int argc, char **argv)
            bms_soc_get(&g_soc));
     fflush(stdout);
 
-    while (!g_stop)
+    /*
+     * 两种调度跑同一套业务：
+     *   rtos —— 三个周期任务，采样优先于通信，通信优先于维护
+     *   loop —— 单循环轮流调用，用来对照与定位
+     * 输出应当一致，CI 会逐条比对状态迁移。
+     */
+    if (use_rtos)
     {
-        uint64_t now = now_ms();
-        uint64_t elapsed = now - t0;
-
-        if (elapsed / 1000 >= (uint64_t)seconds && seconds > 0)
-            break;
-
-        /* ---- 10ms 采样与控制 ---- */
-        if (now - last_sample >= BMS_SAMPLE_PERIOD_MS)
-        {
-            uint32_t dt = (uint32_t)(now - last_sample);
-
-            g_raw = source_sample(&g_src, elapsed);
-
-            /* 三路独立滤波：电压慢变、电流快变、温度几乎不变 */
-            g_filt.pack_mv = (uint32_t)bms_chan_push(&g_ch_mv, (int32_t)g_raw.pack_mv);
-            g_filt.current_ma = bms_chan_push(&g_ch_ma, g_raw.current_ma);
-            g_filt.temp_dc = (int16_t)bms_chan_push(&g_ch_tc, g_raw.temp_dc);
-
-            /*
-             * SOC 用原始电流积分：滤波会引入滞后，积分不需要平滑。
-             *
-             * SOH 紧跟其后，并把「刚才是不是发生了 OCV 修正」告诉它 ——
-             * 容量学习只认 OCV 定死的端点，用积分自己推出来的 SOC 反推容量
-             * 是循环论证，算出来永远等于标称值。
-             */
-            {
-                uint32_t corr_before = g_soc.corrections;
-
-                bms_soc_step(&g_soc, g_raw.current_ma, g_raw.pack_mv, g_raw.temp_dc, dt);
-
-                bms_soh_step(&g_soh, g_raw.current_ma, bms_soc_get(&g_soc),
-                             g_soc.corrections != corr_before, dt);
-            }
-
-            bms_prot_step(&g_prot, &g_raw, &g_filt, dt);
-
-            /* 保护状态 -> 故障存储器。每轮都要调，见 bms_dtc.h */
-            bms_dtc_sync(&g_dtcs, g_prot.faults, (uint32_t)now);
-
-            last_sample = now;
-        }
-
-        /* ---- 100ms 上报 ---- */
-        if (now - last_tx >= TX_PERIOD_MS)
-        {
-            struct can_matrix_pack_data_t msg;
-            uint8_t buf[8];
-
-            memset(&msg, 0, sizeof(msg));
-            msg.pack_voltage = (uint16_t)(g_filt.pack_mv / 10);
-            msg.pack_current = (int16_t)(g_filt.current_ma / 10);
-            msg.soc = (uint8_t)(bms_soc_get(&g_soc) / 10);
-            msg.temp_max = (int8_t)((g_filt.temp_dc / 10) + 40);
-            msg.prot_state = (uint8_t)bms_prot_state(&g_prot);
-            msg.fault_code = (uint8_t)(bms_prot_faults(&g_prot) & 0xFF);
-
-            if (can_matrix_pack_data_pack(buf, &msg, sizeof(buf)) > 0)
-                send_frame(&can, buf, 8);
-
-            last_tx = now;
-        }
-
-        /* ---- 状态变化时打印（这是最有信息量的日志） ---- */
-        if (last_state != (int)g_prot.state)
-        {
-            printf("[bms] t=%5llums  state %d -> %d  faults=0x%04X relay=%s\n",
-                   (unsigned long long)elapsed, last_state, g_prot.state,
-                   g_prot.faults,
-                   bms_prot_relay(&g_prot) == BMS_RELAY_OPEN ? "OPEN" : "CLOSED");
-            fflush(stdout);
-            last_state = g_prot.state;
-        }
-
-        /* ---- 1s 打一次概要 ---- */
-        if (now - last_log >= 1000)
-        {
-            printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X\n",
-                   (unsigned long long)elapsed,
-                   g_filt.pack_mv, g_filt.current_ma,
-                   g_filt.temp_dc / 10, (g_filt.temp_dc < 0 ? -g_filt.temp_dc : g_filt.temp_dc) % 10,
-                   bms_soc_get(&g_soc), g_prot.state, g_prot.faults,
-                   (unsigned)g_soc.corrections, (unsigned)g_bal.mask);
-            fflush(stdout);
-            last_log = now;
-        }
-
-        /* ---- UDS ---- */
-        isotp_poll(&tp, &can);
-
-        {
-            uint16_t len = 0;
-
-            if (isotp_recv(&tp, req, sizeof(req), &len) == ISOTP_OK)
-            {
-                int rlen = uds_handle_request(&srv, req, len, resp, sizeof(resp));
-
-                if (rlen > 0)
-                {
-                    isotp_send(&tp, &can, resp, (uint16_t)rlen);
-
-                    /* 把响应推完再继续，否则下一次请求可能打断传输 */
-                    for (int i = 0; i < 50 && isotp_tx_busy(&tp); i++)
-                    {
-                        isotp_poll(&tp, &can);
-                        usleep(500);
-                    }
-                }
-            }
-        }
-
-        /* S3 会话计时需要推进 */
-        {
-            static uint64_t last_tick = 0;
-            uint64_t t = now_ms();
-
-            if (last_tick == 0)
-                last_tick = t;
-
-            uds_tick(&srv, (uint32_t)(t - last_tick));
-            last_tick = t;
-        }
-
-        /*
-         * 均衡决策，每秒一次。
-         *
-         * 只在保护状态正常时才动：保护动作期间端电压已经不可信，
-         * 而且主回路是断的，均衡没有意义。
-         * 场景源没有单节电压，g_cells 为 0，这里自然什么都不做。
-         */
-        if (now - last_balance >= 1000u)
-        {
-            uint32_t dtb = (uint32_t)(now - last_balance);
-            uint16_t m = 0;
-
-            if (bms_prot_state(&g_prot) == 0 && g_cells > 0)
-            {
-                m = bms_balance_step(&g_bal, g_cell_mv, g_cells,
-                                     g_filt.current_ma, g_filt.temp_dc, dtb);
-            }
-            else
-            {
-                bms_balance_off(&g_bal);
-            }
-
-            if (g_src.afe_mode)
-                (void)bms_afe_set_balance(&g_src.afe, m);
-
-            last_balance = now;
-        }
-
-        /*
-         * 参数区落盘。每秒问一次，真正写不写由 bms_persist 判断：
-         * 状态没变不写，变了也要过最小间隔 —— 直接每轮写会把 Flash 写穿。
-         */
-        if (g_persist_ok && now - last_flush >= 1000u)
-        {
-            bms_persist_flush(&g_persist, (uint32_t)now);
-            last_flush = now;
-        }
-
-        usleep(2000);
+        if (bms_sched_run() != 0)
+            printf("[bms] scheduler failed to start, nothing was run\n");
+    }
+    else
+    {
+        app_run_loop();
     }
 
     if (g_persist_ok)

@@ -97,6 +97,49 @@ jobs:
           fi
           echo "afe source verified"
 
+      # 两种调度跑同一套业务：状态迁移的序列与时刻必须一致
+      - name: RTOS scheduler matches the superloop
+        run: |
+          ./node --if vcan0 --seconds 25 --sched loop > /tmp/bms_loop.log 2>&1 || true
+          ./node --if vcan0 --seconds 25 --sched rtos > /tmp/bms_rtos.log 2>&1 || true
+
+          echo "---- superloop ----"
+          grep "state .* -> " /tmp/bms_loop.log || true
+          echo "---- rtos ----"
+          grep "state .* -> " /tmp/bms_rtos.log || true
+
+          /usr/bin/python3 - <<'PY'
+          import re, sys
+
+          def transitions(path):
+              out = []
+              for line in open(path, encoding='utf-8', errors='replace'):
+                  m = re.search(r"t=\s*(\d+)ms\s+state\s+(-?\d+)\s+->\s+(\d+)", line)
+                  if m:
+                      out.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+              return out
+
+          loop = transitions('/tmp/bms_loop.log')
+          rtos = transitions('/tmp/bms_rtos.log')
+
+          if len(loop) < 4 or len(rtos) < 4:
+              print('not enough transitions:', len(loop), len(rtos))
+              sys.exit(1)
+
+          # 迁移序列必须完全一致（起点 -1 -> 0 也算一次）
+          if [x[1:] for x in loop] != [x[1:] for x in rtos]:
+              print('different sequences')
+              sys.exit(1)
+
+          # 同一迁移的时刻差不能超过 100 ms（调度粒度 10 ms，留足余量）
+          for a, b in zip(loop, rtos):
+              if abs(a[0] - b[0]) > 100:
+                  print('timing drift:', a, b)
+                  sys.exit(1)
+
+          print('scheduler parity ok:', len(loop), 'transitions')
+          PY
+
       # 参数区：第一次上电写默认值，第二次必须恢复出上一轮的锚点与循环号
       - name: Persistence across restart
         run: |
