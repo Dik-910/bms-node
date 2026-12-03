@@ -15,6 +15,14 @@
 #define BMS_DEFAULT_CELLS        13
 #define BMS_DEFAULT_Q_MAH        100000u   /* 100 Ah */
 
+/*
+ * 支持的最大串数。
+ *
+ * 定义在这一层而不是 afе 层：单节电压要随采样一起传给业务层，
+ * 如果这里引用 AFE 的常量，业务层就被绑上了具体的采样芯片。
+ */
+#define BMS_CELLS_MAX            16
+
 /* 采样周期：10 ms（100 Hz）。与 CAN 上报解耦，上报是 50~100ms 一次 */
 #define BMS_SAMPLE_PERIOD_MS     10u
 
@@ -30,6 +38,16 @@ typedef struct
     uint32_t pack_mv;      /* 包端电压，mV */
     int32_t  current_ma;   /* 充电为正、放电为负，mA */
     int16_t  temp_dc;      /* 最高单体温度，0.1℃ */
+
+    /*
+     * 单节电压。cells_n 为 0 表示这一路没有单节数据（比如场景源、
+     * 或者 AFE 读失败），此时保护只按包电压判断。
+     *
+     * 放在结构体里而不是用指针：随 raw / filt 一起传递，生命周期清楚，
+     * 也不会出现「指针指向的数组已被下一帧覆盖」这种问题。
+     */
+    uint8_t  cells_n;
+    uint16_t cell_mv[BMS_CELLS_MAX];
 } bms_sample_t;
 
 /* 保护动作：上层据此控制主回路 */

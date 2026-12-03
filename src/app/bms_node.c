@@ -233,6 +233,8 @@ static bms_sample_t scene_sample(uint64_t elapsed_ms)
         {
             bms_sample_t s;
 
+            memset(&s, 0, sizeof(s));   /* 新增字段后必须清，否则 cells_n 是栈上的垃圾值 */
+
             s.pack_mv = g_scene[i].mv;
             s.current_ma = g_scene[i].ma;
             s.temp_dc = g_scene[i].dc;
@@ -244,6 +246,8 @@ static bms_sample_t scene_sample(uint64_t elapsed_ms)
     {
         bms_sample_t s;
         const scene_step_t *last = &g_scene[SCENE_STEPS - 1];
+
+        memset(&s, 0, sizeof(s));
 
         s.pack_mv = last->mv;
         s.current_ma = last->ma;
@@ -734,6 +738,15 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
         s.pack_mv = a.pack_mv;
         s.current_ma = a.current_ma;
         s.temp_dc = a.temp_dc;
+
+        /*
+         * 单节电压随采样一起交给业务层。
+         * 保护要用它做单体判据 —— 只看包压会放过「一节过压、其余偏低」这种情况。
+         */
+        s.cells_n = (a.cells <= BMS_CELLS_MAX) ? a.cells : (uint8_t)BMS_CELLS_MAX;
+
+        for (i = 0; i < (int)s.cells_n; i++)
+            s.cell_mv[i] = a.cell_mv[i];
 
         g_cells = a.cells;
 

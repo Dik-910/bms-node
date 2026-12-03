@@ -27,6 +27,8 @@ static bms_sample_t mk(uint32_t mv, int32_t ma, int16_t dc)
 {
     bms_sample_t s;
 
+    memset(&s, 0, sizeof(s));   /* cells_n 必须是 0，否则会被当成有单节数据 */
+
     s.pack_mv = mv;
     s.current_ma = ma;
     s.temp_dc = dc;
@@ -320,6 +322,141 @@ static void test_warn_blocks_recover(void)
           p.state, BMS_PROT_NORMAL);
 }
 
+
+/*
+ * 13 串的采样，pack 由各节相加得到（和真实采样一致）。
+ * idx >= 0 时把那一节改成 special，用来造「一节偏离、其余正常」的工况。
+ */
+static bms_sample_t cells13(uint16_t base, int idx, uint16_t special)
+{
+    bms_sample_t s;
+    uint32_t sum = 0;
+
+    memset(&s, 0, sizeof(s));
+
+    s.cells_n = 13;
+
+    for (int i = 0; i < 13; i++)
+    {
+        s.cell_mv[i] = (i == idx) ? special : base;
+        sum += s.cell_mv[i];
+    }
+
+    s.pack_mv = sum;
+    s.current_ma = 0;
+    s.temp_dc = 250;
+
+    return s;
+}
+
+/*
+ * 单体过压而包压正常 —— 这是只按包压判断会漏掉的工况。
+ *
+ * 一节 3.70V、其余 3.30V：包压 43.3V，离 46.15V 的告警线还远，
+ * 但那一节已经超过 3.65V 的保护点（47.45/13）。
+ */
+static void test_cell_ov_under_normal_pack(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nCell over-voltage with a normal pack voltage\n");
+
+    bms_prot_init(&p, 0);
+
+    s = cells13(3300, 0, 3700);
+    check(s.pack_mv == 43300, "pack looks fine", s.pack_mv, 43300);
+
+    step(&p, s, 1, 100);
+
+    check(p.state == BMS_PROT_PROTECT, "cell OV trips", p.state, BMS_PROT_PROTECT);
+    check((p.faults & BMS_F_OV_PROT) != 0, "OV_PROT bit set",
+          p.faults & BMS_F_OV_PROT, BMS_F_OV_PROT);
+    check(bms_prot_relay(&p) == BMS_RELAY_OPEN, "relay opens", 0, 0);
+
+    /* 那一节回落到 3.30V 后应当恢复（迟滞 500mV 折合约 38mV/节） */
+    s = cells13(3300, -1, 0);
+    step(&p, s, 1, 100);
+    check(p.state == BMS_PROT_RECOVER, "recovers once the cell is back",
+          p.state, BMS_PROT_RECOVER);
+}
+
+/* 单体欠压同理：包压 42.2V 不触发，但那一节已经到 2.60V */
+static void test_cell_uv_under_normal_pack(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nCell under-voltage with a normal pack voltage\n");
+
+    bms_prot_init(&p, 0);
+
+    s = cells13(3300, 4, 2600);
+    check(s.pack_mv == 42200, "pack looks fine", s.pack_mv, 42200);
+
+    step(&p, s, 1, 100);
+
+    check(p.state == BMS_PROT_PROTECT, "cell UV trips", p.state, BMS_PROT_PROTECT);
+    check((p.faults & BMS_F_UV_PROT) != 0, "UV_PROT bit set",
+          p.faults & BMS_F_UV_PROT, BMS_F_UV_PROT);
+}
+
+/*
+ * 没有单节数据时必须退回只用包压 —— 这是场景源与 AFE 读失败时的路径，
+ * 行为要与改造前一模一样，否则 CI 里按场景调好的迁移时刻全都会变。
+ */
+static void test_cell_absent_falls_back(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nNo cell data falls back to pack voltage\n");
+
+    bms_prot_init(&p, 0);
+
+    s = mk(46500, 0, 250);          /* 越过告警、不到保护 */
+    check(s.cells_n == 0, "no cell data", s.cells_n, 0);
+
+    step(&p, s, 1, 100);
+    check(p.state == BMS_PROT_WARN, "same as before the change",
+          p.state, BMS_PROT_WARN);
+
+    /* 但把同一组数据加上单节信息，结果就应该变了 */
+    {
+        bms_sample_t c = cells13(3300, 0, 3800);
+
+        bms_prot_init(&p, 0);
+        step(&p, c, 1, 100);
+        check(p.state == BMS_PROT_PROTECT, "cell data changes the verdict",
+              p.state, BMS_PROT_PROTECT);
+    }
+}
+
+/*
+ * cells_n 是外部数据，写坏了也不能让它去跳闸。
+ * 越界时按「没有单节数据」处理。
+ */
+static void test_cell_corrupt_count_ignored(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nCorrupt cell count is ignored\n");
+
+    bms_prot_init(&p, 0);
+
+    s = mk(42000, 0, 250);
+    s.cells_n = 99;
+
+    for (int i = 0; i < BMS_CELLS_MAX; i++)
+        s.cell_mv[i] = 5000;        /* 真被读到的话会立刻跳闸 */
+
+    step(&p, s, 1, 100);
+
+    check(p.state == BMS_PROT_NORMAL, "garbage ignored", p.state, BMS_PROT_NORMAL);
+    check(p.faults == 0, "no faults from garbage", p.faults, 0);
+}
+
 int main(void)
 {
     printf("=== bms_protect_test ===\n");
@@ -332,6 +469,10 @@ int main(void)
     test_temperature();
     test_undervoltage();
     test_warn_blocks_recover();
+    test_cell_ov_under_normal_pack();
+    test_cell_uv_under_normal_pack();
+    test_cell_absent_falls_back();
+    test_cell_corrupt_count_ignored();
 
     printf("\nResult: %d checks, %d failed\n", g_total, g_fail);
     return g_fail == 0 ? 0 : 1;

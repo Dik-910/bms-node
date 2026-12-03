@@ -23,6 +23,7 @@ CAN / ISO-TP / UDS 协议栈复用 [can-node](https://github.com/Dik-910/can-nod
 | 诊断 | `src/uds/` `src/net/` | UDS over ISO-TP，0x10/11/14/19/22/27/2E/31/34/36/37/3E |
 | 上报 | `src/can/` | 0x200 PackData，100 ms，DBC 生成编解码 |
 | 跨复位状态 | `src/app/bms_persist.c` | SOC 锚点 / SOH / 阈值 / 故障历史，双页 NVM |
+| 调度 | `src/app/bms_sched.c` | FreeRTOS 三任务；`--sched loop` 可退回单循环对照 |
 
 ## 实现取向
 
@@ -268,6 +269,66 @@ I2C 不应答。
 
 恢复的条件是「延时到」**且**「无告警」——只看延时的话，带着告警合闸会立刻又跳。
 
+### 单体级判据
+
+只看包电压会漏掉一种工况：一节 4.30 V、其余 3.10 V 时，13 串包压 42.7 V
+完全正常，而那一节已经在析锂。
+
+做法是把单节极值**折算成等效包压**，与包级判据合并：
+
+```
+过压：max(包压, 最高单体 × 串数)
+欠压：min(包压, 最低单体 × 串数)
+```
+
+4.30 × 13 = 55.9 V，必然越过 47.45 V 的保护线。全部单体均衡时两者接近，
+不会误动作。
+
+这样不必新增故障位、不必改状态机、DTC 映射表也不用动——代价是
+**包级阈值必须等于单节阈值 × 串数**（默认 47450 = 3650 × 13 正是这个关系）。
+
+没有单节数据时（场景源、AFE 读失败、`cells_n` 越界）自动退回只用包压，
+行为与改造前完全一致。
+
+单节没有滤波值：单体过压是最后一道线，滑窗平均会带来滞后，
+抗毛刺交给迟滞带。
+
+## 任务划分
+
+业务先拆成三个自包含的步骤，再交给调度器。两步分开的好处是：换调度方式时
+业务代码一行不用改。
+
+| 任务 | 优先级 | 周期 | 内容 |
+|---|---|---|---|
+| 采样 | 4 | 10 ms | 采样 → 滤波 → SOC → SOH → 保护 |
+| 通信 | 3 | 2 ms | CAN 上报（100 ms 一次）+ ISO-TP/UDS + 会话计时 |
+| 维护 | 2 | 200 ms | 均衡 / 落盘 / 概要日志（内部再按 1 s 节流）|
+
+**为什么通信必须独立成任务**：一次多帧 UDS 响应要在 STmin 约束下逐帧发，
+阻塞几十毫秒。塞进采样任务会让保护判断漏拍——这是拆任务最实际的理由，
+不是为了「看起来像用了 RTOS」。
+
+### 数据共享
+
+采样任务是唯一的写者，其余任务只读一份快照：
+
+```c
+static void snap_publish(void);        /* 采样任务每 10 ms 调 */
+static void snap_get(app_state_t *);   /* 其余任务读之前先拷一份 */
+```
+
+必须加锁的原因是 SOC 的电荷累加是 `int64`。32 位 MCU 上读它不是原子的，
+不加锁会读到「高 32 位是新的、低 32 位是旧的」这种中间态——而这种错
+在 PC 上永远复现不了。
+
+### 两种调度
+
+`--sched rtos`（默认）与 `--sched loop` 跑**同一套业务**。保留单循环不是
+为了兼容旧代码，是给 RTOS 版当对照：CI 跑两遍，比对状态迁移的序列与时刻，
+误差超过 100 ms 判失败。
+
+实测两次运行的迁移时刻差在 13 ms 以内（调度粒度 10 ms）。
+
 ## 采样与滤波
 
 ```
@@ -461,7 +522,7 @@ SOC 是由「基准点 + 自基准点以来的电荷」算出来的。只存结�
 
 ```bash
 make                # 编译 node 与全部测试
-make test           # 330 项断言
+make test           # 343 项断言
 ./node --if vcan0   # 在 vcan0 上跑 30 秒完整生命周期
 ```
 
@@ -478,19 +539,20 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 ./node --if vcan0 --reset-nvm      # 擦除参数区，等价于一块新板子
 ./node --if vcan0 --source afe     # 采样经 BQ769x0 寄存器模型往返
 ./node --if vcan0 --source afe --ship-on-exit   # 退出时进船模式
+./node --if vcan0 --sched loop     # 退回单循环调度（与 RTOS 版对照）
 ```
 
 `--source afe` 把场景拆成单节真值写进 `afe_sim` 的寄存器，再走完整驱动读回来，
 业务层拿到的是 14 位量化后的值。它证明抽象层能插进主循环，但**仍不是真实硬件**——
 芯片行为来自寄存器模型，不是 I2C 上的实物。默认仍是 `scene`。
 
-`make test` 共 330 项：
+`make test` 共 343 项：
 
 | 套件 | 覆盖 |
 |---|---|
 | `bms_filter_test` | 15 项：窗口未满、稳态无偏、阶跃单调、噪声抑制 |
 | `bms_soc_test` | 39 项：积分精度、钳位、OCV 三个门槛、无修正时的漂移、低温容量与效率、温度突变不跳变、低温静置 |
-| `bms_protect_test` | 43 项：四条迁移路径、迟滞、双路、过流分方向、温度上下限、告警阻塞恢复 |
+| `bms_protect_test` | 56 项：四条迁移路径、迟滞、双路、过流分方向、温度上下限、告警阻塞恢复 |
 | `bms_dtc_test` | 36 项：六个保护位逐个映射、无孤儿码、告警不入库、两循环确认、老化清除 |
 | `afe_test` | 96 项：CRC 标准向量、出厂校准读取、电压/整包/电流/温度换算、FET 位不误伤、CRC 错帧拒绝、器件无应答 |
 | `bms_persist_test` | 47 项：SOC/SOH/循环号跨复位、故障条目跨复位、版本不符/截断/越界整份拒绝、旧版本数据仍可读、写频率 |
@@ -520,12 +582,13 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 ```
 src/bms/          业务层：滤波、SOC、SOH、保护、故障码映射、类型
 src/afe/          采样层：AFE 接口、BQ769x0 驱动、寄存器模型
-src/app/          bms_node.c 主循环、bms_persist 跨复位状态
+src/app/          bms_node.c 业务与入口、bms_sched.c 任务划分、bms_persist 跨复位状态
 src/can/          协议栈（来自 can-node）+ DBC 生成的编解码
 src/net/          ISO-TP（同上）
 src/uds/          UDS 与故障存储（同上）
 src/nvm/          参数区：双页交替、掉电回退、文件模拟 Flash（来自 can-node）
 src/util/         crc32（同上）
+thirdparty/       FreeRTOS 内核（POSIX 移植，只在调度层使用）
 test/             单元测试
 tools/            sync_stack.sh 协议栈与参数区同步脚本
 ```
@@ -539,7 +602,9 @@ tools/            sync_stack.sh 协议栈与参数区同步脚本
   真板子需要换成扇区读写；`nvm_store` 的双页逻辑不用改
 - **SOH 不回流**：能测出容量衰减并上报，但 `Q_rated` 仍是配置常量，
   老化后 SOC 照样会偏。回流要先把容量与锚点绑定存储，见上文「与 SOC 的关系」
-- **无看门狗**：目标板需要独立看门狗 + 主循环喂狗
+- **无看门狗**：目标板上应由最低优先级任务喂狗，且要在采样任务超时时能复位
+- **内核是 POSIX 移植**：目标板需换成 Cortex-M 的 port，`FreeRTOSConfig.h`
+  里三处要按实际主频与 RAM 改（见文件头注释）
 - **Bootloader 未接入**：can-node 有双区 Bootloader，本节点尚未对接
 
 ## 许可证

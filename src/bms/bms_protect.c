@@ -103,6 +103,70 @@ void bms_prot_init(bms_prot_t *p, const bms_prot_cfg_t *cfg)
     p->state = BMS_PROT_NORMAL;
 }
 
+
+/*
+ * 把单节极值折算成「等效包压」，与包级判据合并。
+ *
+ *   过压：max(包压, 最高单体 × 串数)
+ *   欠压：min(包压, 最低单体 × 串数)
+ *
+ * 为什么折算而不是另立一套状态位：
+ *
+ *   一节 4.30V、其余 3.10V 时，包压 42.7V 完全正常，保护不会动作 ——
+ *   但那一节已经在析锂。折算后等效包压 4.30×13 = 55.9V，必然越过 47.45V
+ *   的保护线，用同一套比较逻辑就能抓住它。
+ *
+ *   好处是不用改状态机、不用加故障位、DTC 映射表也不用动。
+ *   全部单体均衡时，最高单体 × 串数 与实际包压接近，不会误动作。
+ *
+ * 前提：包级阈值等于单节阈值 × 串数。默认值就是按这个关系配的
+ * （47450 = 3650 × 13）。
+ *
+ * 单节没有滤波值。单体过压是最后一道线，滑窗平均会带来滞后；
+ * 抗毛刺交给迟滞带，而不是交给滤波。
+ */
+static void cell_extrapolate(const bms_sample_t *raw,
+                             uint32_t *hi, uint32_t *hi_f,
+                             uint32_t *lo, uint32_t *lo_f)
+{
+    uint16_t mx = 0;
+    uint16_t mn = 0xFFFFu;
+    uint32_t n;
+    uint32_t cell_hi, cell_lo;
+
+    /*
+     * 少于两节时折算没有意义（单节包就是那一节）。
+     * 超过上限说明数据是坏的 —— 宁可退回只用包压，也不能拿垃圾值去跳闸。
+     */
+    if (raw->cells_n < 2 || raw->cells_n > BMS_CELLS_MAX)
+        return;
+
+    n = raw->cells_n;
+
+    for (uint8_t i = 0; i < raw->cells_n; i++)
+    {
+        if (raw->cell_mv[i] > mx)
+            mx = raw->cell_mv[i];
+        if (raw->cell_mv[i] < mn)
+            mn = raw->cell_mv[i];
+    }
+
+    cell_hi = (uint32_t)mx * n;
+    cell_lo = (uint32_t)mn * n;
+
+    if (cell_hi > *hi)
+    {
+        *hi = cell_hi;
+        *hi_f = cell_hi;
+    }
+
+    if (cell_lo < *lo)
+    {
+        *lo = cell_lo;
+        *lo_f = cell_lo;
+    }
+}
+
 bms_prot_state_t bms_prot_step(bms_prot_t *p, const bms_sample_t *raw,
                                const bms_sample_t *filt, uint32_t dt_ms)
 {
@@ -115,15 +179,18 @@ bms_prot_state_t bms_prot_step(bms_prot_t *p, const bms_sample_t *raw,
 
     f = p->faults;
 
-    /* ---- 电压 ---- */
-    eval_high(raw->pack_mv, filt->pack_mv, p->cfg.ov_warn_mv, p->cfg.hyst_mv,
-              BMS_F_OV_WARN, &f);
-    eval_low(raw->pack_mv, filt->pack_mv, p->cfg.uv_warn_mv, p->cfg.hyst_mv,
-             BMS_F_UV_WARN, &f);
-    eval_high(raw->pack_mv, filt->pack_mv, p->cfg.ov_prot_mv, p->cfg.hyst_mv,
-              BMS_F_OV_PROT, &f);
-    eval_low(raw->pack_mv, filt->pack_mv, p->cfg.uv_prot_mv, p->cfg.hyst_mv,
-             BMS_F_UV_PROT, &f);
+    /* ---- 电压：包级 + 单节折算（见 cell_extrapolate） ---- */
+    {
+        uint32_t v_hi = raw->pack_mv, v_hi_f = filt->pack_mv;
+        uint32_t v_lo = raw->pack_mv, v_lo_f = filt->pack_mv;
+
+        cell_extrapolate(raw, &v_hi, &v_hi_f, &v_lo, &v_lo_f);
+
+        eval_high(v_hi, v_hi_f, p->cfg.ov_warn_mv, p->cfg.hyst_mv, BMS_F_OV_WARN, &f);
+        eval_low(v_lo, v_lo_f, p->cfg.uv_warn_mv, p->cfg.hyst_mv, BMS_F_UV_WARN, &f);
+        eval_high(v_hi, v_hi_f, p->cfg.ov_prot_mv, p->cfg.hyst_mv, BMS_F_OV_PROT, &f);
+        eval_low(v_lo, v_lo_f, p->cfg.uv_prot_mv, p->cfg.hyst_mv, BMS_F_UV_PROT, &f);
+    }
 
     /* ---- 电流：拆成充电/放电两个方向，各自独立判断 ---- */
     charge_raw  = (raw->current_ma  > 0) ? raw->current_ma  : 0;
