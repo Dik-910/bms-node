@@ -67,7 +67,7 @@ jobs:
       # AFE 路径：采样经 BQ769x0 寄存器模型往返一遍，证明抽象层能插进主循环
       - name: AFE source through the register model
         run: |
-          ./node --if vcan0 --seconds 30 --source afe > /tmp/bms_afe.log 2>&1 || true
+          ./node --if vcan0 --seconds 30 --source afe --ship-on-exit > /tmp/bms_afe.log 2>&1 || true
           head -20 /tmp/bms_afe.log
 
           grep -q "source: BQ769x0 register model, 13 cells" /tmp/bms_afe.log
@@ -80,6 +80,9 @@ jobs:
           grep -q "bal=0x0008" /tmp/bms_afe.log
           # 保护动作期间必须关掉均衡
           grep -qE "prot=2 .*bal=0x0000" /tmp/bms_afe.log
+          # 关机进船模式，且必须发生在落盘之后（进去就存不进东西了）
+          grep -q "ship mode on exit: entered" /tmp/bms_afe.log
+          awk '/nvm: state saved/{a=NR} /ship mode on exit: entered/{b=NR} END{exit !(a && b && a < b)}'
           echo "afe source verified"
 
       # 参数区：第一次上电写默认值，第二次必须恢复出上一轮的锚点与循环号

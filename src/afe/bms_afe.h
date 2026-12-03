@@ -71,6 +71,17 @@ typedef struct
      * 同时导通会把两节短接。实现必须拒绝相邻位，而不是信任调用方。
      */
     int (*set_balance)(void *ctx, uint16_t mask);
+
+    /*
+     * 进船模式：切断输出并让芯片进入低功耗关断，直到 WKUP 脉冲把它叫醒。
+     *
+     * 调用之后芯片不再应答 I2C，必须重新 init 才能继续用。
+     * 副作用是主回路断电，所以只能在「准备长期存放」或「断电关机」时调。
+     */
+    int (*ship)(void *ctx);
+
+    /* 唤醒脉冲。没有 WKUP 引脚的平台（比如单元测试的纯寄存器模型）返回 E_ARG */
+    int (*wake)(void *ctx);
 } bms_afe_ops_t;
 
 typedef struct
@@ -85,5 +96,7 @@ int bms_afe_set_fet(bms_afe_t *afe, int chg_on, int dsg_on);
 int bms_afe_read_faults(bms_afe_t *afe, uint16_t *bits);
 int bms_afe_clear_faults(bms_afe_t *afe);
 int bms_afe_set_balance(bms_afe_t *afe, uint16_t mask);
+int bms_afe_ship(bms_afe_t *afe);
+int bms_afe_wake(bms_afe_t *afe);
 
 #endif /* BMS_AFE_H */

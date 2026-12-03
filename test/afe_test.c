@@ -485,6 +485,82 @@ static void test_balance(void)
           r.drv.balance, 0x0842);
 }
 
+static void test_ship_and_wake(void)
+{
+    rig_t r;
+    bms_afe_board_t board;
+    uint8_t v = 0;
+
+    printf("\nShip mode and wake-up\n");
+
+    /* 没有 WKUP 引脚时，唤醒必须明确失败而不是假装成功 */
+    rig_setup(&r, 5);
+    check(bms_afe_wake(&r.afe) == BMS_AFE_E_ARG, "wake needs a pin",
+          bms_afe_wake(&r.afe), BMS_AFE_E_ARG);
+
+    afe_sim_init(&r.sim, 5);
+    board = afe_sim_board(&r.sim);
+    afe_bq769_bind(&r.drv, afe_sim_i2c(), &r.sim, 5);
+    afe_bq769_set_board(&r.drv, &board);
+
+    check(bms_afe_init(&r.afe, afe_bq769_ops(), &r.drv) == BMS_AFE_OK,
+          "init with board hook", 0, 0);
+    check(r.sim.wake_pulses == 0, "no pulse needed while awake",
+          r.sim.wake_pulses, 0);
+
+    check(bms_afe_ship(&r.afe) == BMS_AFE_OK, "ship accepted", 0, 0);
+    check(r.sim.powered == 0, "chip is off", r.sim.powered, 0);
+    check(r.drv.ready == 0, "driver no longer ready", r.drv.ready, 0);
+    check(afe_bq769_read_reg(&r.drv, BQ_REG_SYS_STAT, &v) == BMS_AFE_E_IO,
+          "no response while off", BMS_AFE_E_IO, BMS_AFE_E_IO);
+
+    check(bms_afe_wake(&r.afe) == BMS_AFE_OK, "wake accepted", 0, 0);
+    check(r.sim.powered == 1, "chip is back", r.sim.powered, 1);
+    check(r.sim.wake_pulses == 1, "exactly one pulse", r.sim.wake_pulses, 1);
+    check(r.drv.ready == 0, "wake alone does not configure", r.drv.ready, 0);
+
+    check(bms_afe_init(&r.afe, afe_bq769_ops(), &r.drv) == BMS_AFE_OK,
+          "re-init after wake", 0, 0);
+    check(r.drv.ready == 1, "ready again", r.drv.ready, 1);
+}
+
+static void test_auto_wake_and_sequence(void)
+{
+    rig_t r;
+    bms_afe_board_t board;
+
+    printf("\nWake on demand and the unlock sequence\n");
+
+    /* 从上电起芯片就在船模式里 */
+    afe_sim_init(&r.sim, 5);
+    r.sim.powered = 0;
+
+    board = afe_sim_board(&r.sim);
+    afe_bq769_bind(&r.drv, afe_sim_i2c(), &r.sim, 5);
+    afe_bq769_set_board(&r.drv, &board);
+
+    /*
+     * 第一次读必然是 NACK。驱动应当自己补一次唤醒脉冲再重试，
+     * 而不是把这个判断推给每个调用方。
+     */
+    check(bms_afe_init(&r.afe, afe_bq769_ops(), &r.drv) == BMS_AFE_OK,
+          "init wakes a sleeping chip", 0, 0);
+    check(r.sim.powered == 1, "chip woken by init", r.sim.powered, 1);
+    check(r.sim.wake_pulses == 1, "one automatic pulse", r.sim.wake_pulses, 1);
+
+    /*
+     * 解锁序列必须完整。直接写第三步不该让芯片掉电 ——
+     * 这正是「分三步」的全部意义：一次误写不能关断整包。
+     */
+    check(afe_bq769_write_reg(&r.drv, BQ_REG_SYS_CTRL1, 0x02) == BMS_AFE_OK,
+          "partial sequence written", 0, 0);
+    check(r.sim.powered == 1, "chip stays on after a partial sequence",
+          r.sim.powered, 1);
+
+    check(bms_afe_ship(&r.afe) == BMS_AFE_OK, "full sequence accepted", 0, 0);
+    check(r.sim.powered == 0, "full sequence powers down", r.sim.powered, 0);
+}
+
 int main(void)
 {
     printf("=== afe_test ===\n");
@@ -501,6 +577,8 @@ int main(void)
     test_fet();
     test_faults();
     test_balance();
+    test_ship_and_wake();
+    test_auto_wake_and_sequence();
     test_crc_error();
     test_power_off();
     test_trip();

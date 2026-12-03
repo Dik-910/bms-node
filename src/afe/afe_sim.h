@@ -42,6 +42,13 @@ typedef struct
     uint8_t  powered;                        /* 0 = 器件未应答，所有事务失败 */
     uint8_t  crc_fault;                      /* 非 0 = 接下来这么多次读的 CRC 被篡改 */
 
+    /* 船模式与唤醒 */
+    uint8_t  shut_step;                      /* 解锁序列走到第几步：0/1/2 */
+    uint8_t  waking;                         /* 已收到上升沿，正在等启动完成 */
+    uint8_t  wake_level;                     /* WKUP 引脚当前电平 */
+    uint32_t wake_ms;                        /* 自上升沿起的累计等待时间 */
+    uint32_t wake_pulses;                    /* 收到的脉冲次数，供观测 */
+
     uint32_t xfers;
     uint32_t writes;
     uint32_t crc_rejects;
@@ -57,5 +64,14 @@ void afe_sim_set_faults(afe_sim_t *s, uint8_t bits);
 
 /* 取一份传输层实现，交给 afe_bq769_bind 的第二个参数 */
 const bms_i2c_t *afe_sim_i2c(void);
+
+/*
+ * 板级钩子：模型里的 WKUP 引脚与虚拟时间。
+ *
+ * 模型会按手册的行为响应：写对 0x00/0x01/0x02 序列就掉电，
+ * 收到上升沿后累计等待满 BQ_WAKE_BOOT_MS 才恢复应答。
+ * 返回的结构体里 ctx 指向 s，调用方负责让 s 比驱动活得久。
+ */
+bms_afe_board_t afe_sim_board(afe_sim_t *s);
 
 #endif /* AFE_SIM_H */

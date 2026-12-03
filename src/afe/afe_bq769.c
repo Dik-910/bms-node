@@ -236,6 +236,78 @@ uint16_t afe_bq769_uv_mv(const afe_bq769_t *d, uint8_t trip)
 
 /* ---------------- 操作表实现 ---------------- */
 
+/*
+ * 唤醒脉冲：WKUP 拉高 ≥100 ms 再拉低，然后等芯片启动。
+ *
+ * 三个时长都不能省：
+ *   10 ms 低电平  —— 确保是上升沿，芯片靠边沿触发
+ *   100 ms 高电平 —— 短了芯片认不到
+ *   1000 ms 等待  —— 这段时间里 I2C 不应答，读它只会拿到 NACK
+ */
+static int bq_wake(void *ctx)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+
+    if (d == 0)
+        return BMS_AFE_E_ARG;
+
+    if (d->board == 0 || d->board->wake_pin == 0 || d->board->delay_ms == 0)
+        return BMS_AFE_E_ARG;
+
+    d->ready = 0;
+
+    d->board->wake_pin(d->board->ctx, 0);
+    d->board->delay_ms(d->board->ctx, 10);
+
+    d->board->wake_pin(d->board->ctx, 1);
+    d->board->delay_ms(d->board->ctx, BQ_WAKE_PULSE_MS);
+
+    d->board->wake_pin(d->board->ctx, 0);
+    d->board->delay_ms(d->board->ctx, BQ_WAKE_BOOT_MS);
+
+    return BMS_AFE_OK;
+}
+
+/*
+ * 进船模式。芯片会切断充放电输出并进入低功耗关断。
+ *
+ * 两步顺序不能反：先主动关管，再发关断序列。
+ * 依赖芯片关断来断电，等于把「输出已断开」这件事交给一次可能失败的 I2C 写。
+ */
+static int bq_ship(void *ctx)
+{
+    afe_bq769_t *d = (afe_bq769_t *)ctx;
+    int rc;
+
+    if (d == 0 || !d->ready)
+        return BMS_AFE_E_ARG;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL2, BQ_CTRL2_CC_EN);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    d->ctrl2 = BQ_CTRL2_CC_EN;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL1, BQ_SHUT_SEQ_1);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    rc = afe_bq769_write_reg(d, BQ_REG_SYS_CTRL1, BQ_SHUT_SEQ_2);
+    if (rc != BMS_AFE_OK)
+        return rc;
+
+    /*
+     * 第三步写下去芯片立刻掉电，这一帧可能收不到 ACK。
+     * 不能据此判失败 —— 否则「关断成功」会被报成错误，调用方重试时芯片已经没了。
+     */
+    (void)afe_bq769_write_reg(d, BQ_REG_SYS_CTRL1, BQ_SHUT_SEQ_3);
+
+    d->ready = 0;
+    d->balance = 0;
+
+    return BMS_AFE_OK;
+}
+
 static int bq_init(void *ctx)
 {
     afe_bq769_t *d = (afe_bq769_t *)ctx;
@@ -257,8 +329,21 @@ static int bq_init(void *ctx)
      * 所以不能写死 —— 写死会让每节电压差几 mV，SOC 平台期直接吃掉几个百分点。
      */
     rc = afe_bq769_read_reg(d, BQ_REG_ADCGAIN1, &g1);
+
+    /*
+     * 读不到不等于芯片坏了：上电时它可能还在船模式，默认是关断的，
+     * 只有 WKUP 脉冲能叫醒。这里自动补一次唤醒再重试，
+     * 免得每个调用方各自判断「要不要先唤醒」。
+     */
+    if (rc != BMS_AFE_OK && d->board != 0 && d->board->wake_pin != 0)
+    {
+        if (bq_wake(d) == BMS_AFE_OK)
+            rc = afe_bq769_read_reg(d, BQ_REG_ADCGAIN1, &g1);
+    }
+
     if (rc != BMS_AFE_OK)
         return rc;
+
     rc = afe_bq769_read_reg(d, BQ_REG_ADCGAIN2, &g2);
     if (rc != BMS_AFE_OK)
         return rc;
@@ -525,11 +610,19 @@ static const bms_afe_ops_t g_bq769_ops =
     bq_read_faults,
     bq_clear_faults,
     bq_set_balance,
+    bq_ship,
+    bq_wake,
 };
 
 const bms_afe_ops_t *afe_bq769_ops(void)
 {
     return &g_bq769_ops;
+}
+
+void afe_bq769_set_board(afe_bq769_t *d, const bms_afe_board_t *board)
+{
+    if (d != 0)
+        d->board = board;
 }
 
 int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
@@ -543,6 +636,7 @@ int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
     /* 不用 memset：结构体里有函数指针，清零后再逐个赋值更容易出错 */
     d->i2c = *i2c;
     d->i2c_ctx = i2c_ctx;
+    d->board = 0;
     d->addr7 = 0x08;
     d->cells = cells;
 
@@ -615,4 +709,20 @@ int bms_afe_set_balance(bms_afe_t *afe, uint16_t mask)
         return BMS_AFE_E_ARG;
 
     return afe->ops->set_balance(afe->ctx, mask);
+}
+
+int bms_afe_ship(bms_afe_t *afe)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->ship == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->ship(afe->ctx);
+}
+
+int bms_afe_wake(bms_afe_t *afe)
+{
+    if (afe == 0 || afe->ops == 0 || afe->ops->wake == 0)
+        return BMS_AFE_E_ARG;
+
+    return afe->ops->wake(afe->ctx);
 }

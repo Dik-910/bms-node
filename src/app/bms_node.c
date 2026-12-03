@@ -69,6 +69,18 @@ static uint16_t g_cell_max;
 static uint16_t g_cell_mv[BMS_AFE_MAX_CELLS];
 static uint8_t  g_cells;
 
+typedef struct
+{
+    int             afe_mode;
+    afe_sim_t       sim;
+    bms_afe_board_t board;
+    afe_bq769_t     drv;
+    bms_afe_t       afe;
+} source_t;
+
+/* 提到文件作用域：UDS 的船模式命令也要用到它 */
+static source_t g_src;
+
 static bms_balance_t g_bal;
 
 static const uint8_t g_vin[17] = "LSVBM1234567890A";
@@ -276,6 +288,39 @@ static int read_cell_max(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/*
+ * 0x0202 写 1：进船模式。
+ *
+ * 顺序要紧：先把状态落盘，再关断芯片。进去之后主回路断电、I2C 也不应答，
+ * 那时再想保存就来不及了。
+ */
+static int write_ship_command(const uint8_t *in, uint8_t len)
+{
+    if (len != 1 || in[0] != 1)
+        return -1;
+
+    if (!g_src.afe_mode)
+    {
+        printf("[bms] ship: no AFE attached\n");
+        fflush(stdout);
+        return -1;
+    }
+
+    if (g_persist_ok)
+        (void)bms_persist_save_now(&g_persist, (uint32_t)now_ms());
+
+    if (bms_afe_ship(&g_src.afe) != BMS_AFE_OK)
+    {
+        printf("[bms] ship: chip did not accept the sequence\n");
+        fflush(stdout);
+        return -1;
+    }
+
+    printf("[bms] entered ship mode, outputs off until WKUP pulse\n");
+    fflush(stdout);
+    return 0;
+}
+
 /* 0x010C：均衡掩码，bit i = 第 i+1 节 */
 static int read_balance_mask(uint8_t *out, uint8_t *len)
 {
@@ -403,6 +448,7 @@ static const uds_did_entry_t g_dids[] =
     {0x010C, 0, 0, read_balance_mask, 0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
+    {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
 };
 
 /* ---------- 上报 ---------- */
@@ -440,13 +486,6 @@ static void on_signal(int sig)
  * 后者的意义是证明抽象层真的能插进主循环，而不只是在单测里跑通。
  * 它仍然不是真实硬件：芯片行为来自 afe_sim，不是 I2C 上的实物。
  */
-typedef struct
-{
-    int         afe_mode;
-    afe_sim_t   sim;
-    afe_bq769_t drv;
-    bms_afe_t   afe;
-} source_t;
 
 static int source_init(source_t *src, int afe_mode)
 {
@@ -461,6 +500,13 @@ static int source_init(source_t *src, int afe_mode)
     if (afe_bq769_bind(&src->drv, afe_sim_i2c(), &src->sim,
                        BMS_DEFAULT_CELLS) != BMS_AFE_OK)
         return -1;
+
+    /*
+     * 绑上 WKUP 钩子。没有它，芯片从上电就在船模式里时 init 会直接失败；
+     * 有了它，init 第一次读失败会自己补一次唤醒脉冲。
+     */
+    src->board = afe_sim_board(&src->sim);
+    afe_bq769_set_board(&src->drv, &src->board);
 
     return bms_afe_init(&src->afe, afe_bq769_ops(), &src->drv);
 }
@@ -542,7 +588,7 @@ int main(int argc, char **argv)
     int seconds = 30;
     int reset_nvm = 0;
     int afe_mode = 0;
-    source_t src;
+    int ship_on_exit = 0;
     uint64_t t0, last_sample = 0, last_tx = 0, last_log = 0, last_flush = 0;
     uint64_t last_balance = 0;
     int last_state = -1;
@@ -559,6 +605,8 @@ int main(int argc, char **argv)
             reset_nvm = 1;
         else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc)
             afe_mode = (strcmp(argv[++i], "afe") == 0);
+        else if (strcmp(argv[i], "--ship-on-exit") == 0)
+            ship_on_exit = 1;
     }
 
     signal(SIGINT, on_signal);
@@ -630,16 +678,16 @@ int main(int argc, char **argv)
     bms_balance_init(&g_bal, 0);
 
     /* ---- 采样源 ---- */
-    if (source_init(&src, afe_mode) != 0)
+    if (source_init(&g_src, afe_mode) != 0)
     {
         printf("[bms] afe init failed, falling back to scene\n");
-        src.afe_mode = 0;
+        g_src.afe_mode = 0;
         afe_mode = 0;
     }
     else if (afe_mode)
     {
         printf("[bms] source: BQ769x0 register model, %u cells\n",
-               (unsigned)src.drv.cells);
+               (unsigned)g_src.drv.cells);
     }
 
     /* ---- 参数区：恢复 SOC 锚点、标定参数与故障历史 ---- */
@@ -721,7 +769,7 @@ int main(int argc, char **argv)
         {
             uint32_t dt = (uint32_t)(now - last_sample);
 
-            g_raw = source_sample(&src, elapsed);
+            g_raw = source_sample(&g_src, elapsed);
 
             /* 三路独立滤波：电压慢变、电流快变、温度几乎不变 */
             g_filt.pack_mv = (uint32_t)bms_chan_push(&g_ch_mv, (int32_t)g_raw.pack_mv);
@@ -854,8 +902,8 @@ int main(int argc, char **argv)
                 bms_balance_off(&g_bal);
             }
 
-            if (src.afe_mode)
-                (void)bms_afe_set_balance(&src.afe, m);
+            if (g_src.afe_mode)
+                (void)bms_afe_set_balance(&g_src.afe, m);
 
             last_balance = now;
         }
@@ -880,8 +928,22 @@ int main(int argc, char **argv)
         printf("[bms] nvm: %s, %u writes total\n",
                (n > 0) ? "state saved" : "save failed",
                (unsigned)g_persist.writes);
-        nvm_file_close(&g_nvm_file);
     }
+
+    /*
+     * 关机前进船模式：主回路断电，芯片进入关断，直到 WKUP 被拉高。
+     * 必须在落盘之后 —— 这一步做完就再也存不进东西了。
+     */
+    if (ship_on_exit && g_src.afe_mode)
+    {
+        int rc = bms_afe_ship(&g_src.afe);
+
+        printf("[bms] ship mode on exit: %s\n",
+               (rc == BMS_AFE_OK) ? "entered" : "failed");
+    }
+
+    if (g_persist_ok)
+        nvm_file_close(&g_nvm_file);
 
     printf("\n[bms] stopping\n");
     printf("[bms] final: soc=%d permille, state=%d, faults=0x%04X, trips=%u, corrections=%u\n",

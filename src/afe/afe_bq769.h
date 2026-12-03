@@ -45,6 +45,21 @@ typedef struct
                 uint8_t *rx, uint8_t rx_len);
 } bms_i2c_t;
 
+/*
+ * 板级钩子。
+ *
+ * 唤醒脉冲不是 I2C 操作：它要驱动一个 GPIO 并等待固定时长。
+ * 把这两件事塞进驱动里，单元测试就没法跑；塞进业务层，又会让
+ * 「怎么唤醒芯片」这种器件细节散落到应用代码里。所以抽成两个函数指针。
+ */
+typedef struct
+{
+    int  (*wake_pin)(void *ctx, int level);   /* 1 = 高，0 = 低 */
+    void (*delay_ms)(void *ctx, uint32_t ms);
+
+    void *ctx;
+} bms_afe_board_t;
+
 /* 寄存器地址（BQ76920/30/40 通用，只列本驱动用到的） */
 #define BQ_REG_SYS_STAT   0x00
 #define BQ_REG_CELLBAL1   0x01   /* 第 1–5 节 */
@@ -67,8 +82,24 @@ typedef struct
 #define BQ_REG_ADCGAIN2   0x59
 
 /* SYS_CTRL1 位 */
+#define BQ_CTRL1_SHUT_B    0x02
+#define BQ_CTRL1_SHUT_A    0x01
 #define BQ_CTRL1_ADC_EN    0x10
 #define BQ_CTRL1_TEMP_SEL  0x08
+
+/*
+ * 进船模式的解锁序列：把 SYS_CTRL1 依次写成这三个值。
+ *
+ * 分三步而不是一次写，是为了防误入 —— 单次写错一个字节不该让整包断电。
+ * 第三步写下去芯片立即掉电，之后 I2C 不再应答。
+ */
+#define BQ_SHUT_SEQ_1 0x00u
+#define BQ_SHUT_SEQ_2 0x01u
+#define BQ_SHUT_SEQ_3 0x02u
+
+/* 唤醒脉冲宽度与芯片启动时间，来自手册与实测经验值 */
+#define BQ_WAKE_PULSE_MS 100u
+#define BQ_WAKE_BOOT_MS  1000u
 
 /* SYS_CTRL2 位 */
 #define BQ_CTRL2_CHG_ON    0x01
@@ -82,6 +113,9 @@ typedef struct
 {
     bms_i2c_t i2c;
     void      *i2c_ctx;
+
+    /* 可选：有 WKUP 引脚时填，没有就留空（纯寄存器模型、纯软件测试） */
+    const bms_afe_board_t *board;
     uint8_t    addr7;
     uint8_t    cells;
 
@@ -108,6 +142,12 @@ typedef struct
  */
 int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
                    uint8_t cells);
+
+/*
+ * 绑定板级钩子。没有 WKUP 引脚的平台不调这个，
+ * 之后 wake 会返回 E_ARG，而 init 也不会尝试自动唤醒。
+ */
+void afe_bq769_set_board(afe_bq769_t *d, const bms_afe_board_t *board);
 
 /* 操作表，可直接交给 bms_afe_init */
 const bms_afe_ops_t *afe_bq769_ops(void);

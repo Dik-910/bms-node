@@ -140,6 +140,33 @@ static void sim_refresh(afe_sim_t *s)
     s->regs[BQ_REG_SYS_STAT] = s->faults;
 }
 
+/*
+ * 船模式的解锁序列。分三步写 SYS_CTRL1，写错任何一步都从头开始。
+ *
+ * 模型必须在这个位置模拟掉电：否则「发序列」和「芯片真的关断」在测试里
+ * 是两件事，驱动写错了也照样过。
+ */
+static void sim_shut_track(afe_sim_t *s, uint8_t val)
+{
+    if (val == (uint8_t)BQ_SHUT_SEQ_1)
+    {
+        s->shut_step = 1;
+    }
+    else if (val == (uint8_t)BQ_SHUT_SEQ_2 && s->shut_step == 1)
+    {
+        s->shut_step = 2;
+    }
+    else if (val == (uint8_t)BQ_SHUT_SEQ_3 && s->shut_step == 2)
+    {
+        s->powered = 0;          /* 掉电：之后所有 I2C 事务都不会被应答 */
+        s->shut_step = 0;
+    }
+    else
+    {
+        s->shut_step = 0;        /* 序列被打断 */
+    }
+}
+
 /* ---------------- 传输层 ---------------- */
 
 static int sim_xfer(void *ctx, uint8_t addr7,
@@ -215,7 +242,10 @@ static int sim_xfer(void *ctx, uint8_t addr7,
             s->regs[tx[0]] = tx[1];
 
         if (tx[0] == BQ_REG_SYS_CTRL1)
+        {
             s->ctrl1 = tx[1];
+            sim_shut_track(s, tx[1]);
+        }
         if (tx[0] == BQ_REG_SYS_CTRL2)
             s->ctrl2 = tx[1];
         if (tx[0] == BQ_REG_CC_CFG)
@@ -293,4 +323,62 @@ void afe_sim_set_faults(afe_sim_t *s, uint8_t bits)
 
     s->faults = bits;
     s->regs[BQ_REG_SYS_STAT] = bits;
+}
+
+/* ---------------- 板级钩子：WKUP 与虚拟时间 ---------------- */
+
+int afe_sim_wake_pin(void *ctx, int level)
+{
+    afe_sim_t *s = (afe_sim_t *)ctx;
+
+    if (s == 0)
+        return -1;
+
+    s->wake_level = (level != 0) ? 1u : 0u;
+
+    if (s->wake_level != 0)
+    {
+        s->wake_pulses++;
+
+        if (!s->powered)
+        {
+            s->waking = 1;
+            s->wake_ms = 0;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * 虚拟时间。芯片在上升沿之后需要一段时间才能应答，
+ * 这段时间内阻塞是应该的 —— 模型用累计等待时间来体现它。
+ */
+void afe_sim_delay_ms(void *ctx, uint32_t ms)
+{
+    afe_sim_t *s = (afe_sim_t *)ctx;
+
+    if (s == 0 || !s->waking)
+        return;
+
+    s->wake_ms += ms;
+
+    if (s->wake_ms >= BQ_WAKE_BOOT_MS)
+    {
+        s->powered = 1;
+        s->waking = 0;
+        s->wake_ms = 0;
+    }
+}
+
+bms_afe_board_t afe_sim_board(afe_sim_t *s)
+{
+    bms_afe_board_t b;
+
+    memset(&b, 0, sizeof(b));
+    b.wake_pin = afe_sim_wake_pin;
+    b.delay_ms = afe_sim_delay_ms;
+    b.ctx = s;
+
+    return b;
 }
