@@ -512,6 +512,7 @@ SOC 是由「基准点 + 自基准点以来的电荷」算出来的。只存结�
 ```bash
 make                # 编译 node 与全部测试
 make test           # 343 项断言
+make sanitize       # ASan + UBSan 构建并运行测试
 ./node --if vcan0   # 在 vcan0 上跑 30 秒完整生命周期
 ```
 

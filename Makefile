@@ -17,13 +17,13 @@ INC     := -I. -Isrc/bms -Isrc/afe -Isrc/can -Isrc/can/generated \
            -I$(RTOS) -I$(RTOS)/include -I$(RTOS)/port
 
 # 编译期宏。**不要写进 CFLAGS**：CI 用命令行 CFLAGS 覆盖，新增的宏会一起丢
-# （include 路径踩过同一个坑，见 docs/design.md 第 5 节）。
+# （include 路径也遵循同一规则）。
 # FreeRTOS 的 POSIX 移植用了 robust mutex 与 clock_gettime，需要放宽到 GNU 扩展。
 # 用空值形式：port.c 自己也 #define _GNU_SOURCE（无值），
 # 带值的 -D 会触发 "redefined" 警告，在 -Werror 下直接失败。
 DEFS    := -D_GNU_SOURCE=
 
-.PHONY: all test clean
+.PHONY: all test clean sanitize
 
 all: node test
 
@@ -66,6 +66,12 @@ test/bms_soh_test: test/bms_soh_test.c src/bms/bms_soh.c src/bms/bms_soc.c
 # 均衡策略是纯函数，不依赖 AFE
 test/bms_balance_test: test/bms_balance_test.c src/bms/bms_balance.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
+
+# AddressSanitizer + UBSan 构建并运行单测。
+# 只覆盖内存与未定义行为，不替代功能用例。
+sanitize:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="-std=c99 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -g" test
 
 clean:
 	$(RM) $(BMS_TESTS) node
