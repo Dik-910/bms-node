@@ -68,21 +68,33 @@ jobs:
       - name: AFE source through the register model
         run: |
           ./node --if vcan0 --seconds 30 --source afe --ship-on-exit > /tmp/bms_afe.log 2>&1 || true
-          head -20 /tmp/bms_afe.log
 
-          grep -q "source: BQ769x0 register model, 13 cells" /tmp/bms_afe.log
+          fail=0
+          need() {
+            grep -qE "$1" /tmp/bms_afe.log || { echo "MISSING: $1"; fail=1; }
+          }
+
+          need "source: BQ769x0 register model, 13 cells"
           # 量化后的值仍要跑出完整生命周期，说明 14 位 ADC 的精度没有破坏阈值判据
-          grep -q "state 0 -> 1" /tmp/bms_afe.log
-          grep -q "state 1 -> 2" /tmp/bms_afe.log
-          grep -q "state 2 -> 3" /tmp/bms_afe.log
-          grep -q "state 3 -> 0" /tmp/bms_afe.log
+          need "state 0 -> 1"
+          need "state 1 -> 2"
+          need "state 2 -> 3"
+          need "state 3 -> 0"
           # 第 4 节被刻意做低了 42 mV，均衡必须选中它（bit3）
-          grep -q "bal=0x0008" /tmp/bms_afe.log
+          need "bal=0x0008"
           # 保护动作期间必须关掉均衡
-          grep -qE "prot=2 .*bal=0x0000" /tmp/bms_afe.log
-          # 关机进船模式，且必须发生在落盘之后（进去就存不进东西了）
-          grep -q "ship mode on exit: entered" /tmp/bms_afe.log
-          awk '/nvm: state saved/{a=NR} /ship mode on exit: entered/{b=NR} END{exit !(a && b && a < b)}'
+          need "prot=2 .*bal=0x0000"
+          # 关机进船模式
+          need "ship mode on exit: entered"
+          # 落盘必须发生在关断之前（进去就再也存不进东西了）
+          awk '/nvm: state saved/{a=NR} /ship mode on exit: entered/{b=NR} END{exit !(a && b && a < b)}' \
+            /tmp/bms_afe.log || { echo "MISSING: save-before-ship ordering"; fail=1; }
+
+          if [ "$fail" -ne 0 ]; then
+            echo "---- 日志末尾 ----"
+            tail -12 /tmp/bms_afe.log
+            exit 1
+          fi
           echo "afe source verified"
 
       # 参数区：第一次上电写默认值，第二次必须恢复出上一轮的锚点与循环号
