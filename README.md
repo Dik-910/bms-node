@@ -592,21 +592,32 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 
 ## 演示输出
 
-采样由一段场景脚本驱动（真实硬件上换成 ADC，其余不变）：
+场景脚本驱动（真实硬件上换成 AFE 采样，其余不变）。场景源只有包级温度，
+`tmin` 与 `dt` 恒为 0：
 
 ```
 [bms] initial soc=800 permille (will be corrected by OCV)
 [bms] t=    0ms  state -1 -> 0  faults=0x0000 relay=CLOSED
-[bms] t= 3002ms  42900mV      0mA  25.0C  soc=500  prot=0 faults=0x0000 corr=1   ← OCV 修正
-[bms] t= 5004ms  43198mV  14998mA  25.8C  soc=500  prot=0 faults=0x0000 corr=1   ← 充电
-[bms] t= 8139ms  state 0 -> 1  faults=0x0001 relay=CLOSED                        ← 过压告警
-[bms] t=11093ms  state 1 -> 2  faults=0x0101 relay=OPEN                          ← 过压保护
-[bms] t=13047ms  state 2 -> 3  faults=0x0001 relay=OPEN                          ← 回落，恢复中
-[bms] t=23049ms  state 3 -> 0  faults=0x0000 relay=CLOSED                        ← 恢复完成
+[bms] t= 3002ms  42900mV      0mA  25.0C  tmin=  0.0C dt=0.0C  soc=500  prot=0  corr=1  ← OCV 修正
+[bms] t= 8139ms  state 0 -> 1  faults=0x0001 relay=CLOSED                     ← 过压告警
+[bms] t=11093ms  state 1 -> 2  faults=0x0101 relay=OPEN                       ← 过压保护
+[bms] t=13047ms  state 2 -> 3  faults=0x0001 relay=OPEN                       ← 回落，恢复中
+[bms] t=23049ms  state 3 -> 0  faults=0x0000 relay=CLOSED                     ← 恢复完成
 [bms] final: soc=500 permille, state=0, faults=0x0000, trips=1, corrections=3
 ```
 
-继电器仅在 PROTECT 与 RECOVER 期间断开。恢复确认期间保持断开，避免故障仍存在时合闸。
+`--source afe` 走三路温感与 FET 输出，同一场景下的片段：
+
+```
+[bms] source: BQ769x0 register model, 13 cells
+[bms] t=   11ms  fet chg=1 dsg=1
+[bms] t= 2124ms  42938mV      0mA  25.3C  tmin= 24.7C dt=0.6C  soc=520  prot=0  bal=0x0008 chg=1
+[bms] t=11008ms  fet chg=0 dsg=0        ← 过压保护，两管都断
+[bms] t=23006ms  fet chg=1 dsg=1        ← 恢复后重新合闸
+```
+
+继电器仅在 PROTECT 与 RECOVER 期间断开；恢复确认期间保持断开，避免故障仍存在时合闸。
+FET 跟随同一个状态，低温禁充只关充电管。
 
 ## 目录
 
