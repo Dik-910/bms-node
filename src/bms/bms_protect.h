@@ -47,6 +47,7 @@ typedef enum
 #define BMS_F_OD_WARN   (1u << 3)   /* 放电过流 */
 #define BMS_F_OT_WARN   (1u << 4)
 #define BMS_F_UT_WARN   (1u << 5)
+#define BMS_F_DT_WARN   (1u << 6)   /* 单体间温差过大 */
 
 #define BMS_F_OV_PROT   (1u << 8)
 #define BMS_F_UV_PROT   (1u << 9)
@@ -55,7 +56,7 @@ typedef enum
 #define BMS_F_OT_PROT   (1u << 12)
 #define BMS_F_UT_PROT   (1u << 13)
 
-#define BMS_F_WARN_MASK 0x003Fu
+#define BMS_F_WARN_MASK 0x007Fu
 #define BMS_F_PROT_MASK 0x3F00u
 
 typedef struct
@@ -75,6 +76,15 @@ typedef struct
     int16_t  ut_warn_dc, ut_prot_dc;
     int16_t  hyst_dc;
 
+    /*
+     * 低温禁充门槛。充电时锂离子在负极析出的风险从 0℃ 附近开始，
+     * 与放电无关，因此不并入 UT_PROT，而是单独一条充电许可。
+     */
+    int16_t  chg_min_dc;
+
+    /* 单体间温差告警门槛：多路温感才有意义，单点不判 */
+    int16_t  dt_warn_dc;
+
     /* 恢复确认时间 */
     uint32_t recover_delay_ms;
 } bms_prot_cfg_t;
@@ -87,6 +97,13 @@ typedef struct
     uint32_t state_ms;      /* 处于当前状态的累计时间 */
     uint16_t faults;        /* 当前活跃故障位 */
     uint32_t trips;         /* 累计进入保护次数，用于观测 */
+
+    /*
+     * 充电许可。带迟滞的锁存：低于门槛置位，回到门槛+迟滞后才释放。
+     * 单独存而不是每次现算，避免在门槛附近反复开关 CHG FET。
+     */
+    uint8_t  chg_inhibit;
+    int16_t  dt_dc;         /* 最近一次温差，供上报 */
 } bms_prot_t;
 
 /* 默认参数：13 串 LFP、100Ah */
@@ -103,6 +120,15 @@ bms_prot_state_t bms_prot_step(bms_prot_t *p, const bms_sample_t *raw,
 
 bms_prot_state_t bms_prot_state(const bms_prot_t *p);
 uint16_t bms_prot_faults(const bms_prot_t *p);
+
+/* 充电许可：低温禁充生效时为 0。放电不受影响 */
+int bms_prot_charge_allowed(const bms_prot_t *p);
+
+/* 是否处于低温禁充状态，供上报与日志区分「禁止充电」与「保护断开」 */
+int bms_prot_chg_inhibited(const bms_prot_t *p);
+
+/* 最近一次单体间温差，0.1℃；单路温感时为 0 */
+int16_t bms_prot_dt_dc(const bms_prot_t *p);
 
 /* 只有 PROTECT 与 RECOVER 期间断开主回路 */
 bms_relay_t bms_prot_relay(const bms_prot_t *p);

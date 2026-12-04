@@ -416,7 +416,7 @@ static int bq_init(void *ctx)
 static int bq_read(void *ctx, bms_afe_sample_t *out)
 {
     afe_bq769_t *d = (afe_bq769_t *)ctx;
-    uint8_t  buf[2];
+    uint8_t  buf[BMS_AFE_MAX_TEMPS * 2];   /* 三路温感连续读，6 字节 */
     int      rc;
     int32_t  pack_mv = 0;
     int32_t  cc;
@@ -474,13 +474,42 @@ static int bq_read(void *ctx, bms_afe_sample_t *out)
         out->current_ma = (int32_t)((cc * 8440 + den / 2) / den);
     }
 
-    /* 4. 温度：TS1 的 14 位码先换成热敏电阻两端 mV，再查表 */
-    rc = bq_read_block(d, BQ_REG_TS1_HI, buf, 2);
-    if (rc != BMS_AFE_OK)
-        return rc;
+    /*
+     * 4. 温度：TS1 起连续读取。每个通道两字节，同样是 14 位码，
+     *    先换成热敏电阻两端 mV，再查表。
+     *
+     *    取最高值用于过温与 SOC，取最低值用于低温禁充。
+     *    只读 TS1 时两者相同，业务层不必区分有没有多路。
+     */
+    {
+        uint8_t n = (d->temps == 0) ? 1u : d->temps;
+        int16_t tmax = 0;
+        int16_t tmin = 0;
 
-    adc = adc14(buf[0], buf[1]);
-    out->temp_dc = ntc_mv_to_dc((int32_t)d->gain_uv * (int32_t)adc / 1000);
+        if (n > BMS_AFE_MAX_TEMPS)
+            n = BMS_AFE_MAX_TEMPS;
+
+        rc = bq_read_block(d, BQ_REG_TS1_HI, buf, (uint8_t)(n * 2u));
+        if (rc != BMS_AFE_OK)
+            return rc;
+
+        for (uint8_t i = 0; i < n; i++)
+        {
+            int16_t t;
+
+            adc = adc14(buf[i * 2], buf[i * 2 + 1]);
+            t = ntc_mv_to_dc((int32_t)d->gain_uv * (int32_t)adc / 1000);
+
+            if (i == 0 || t > tmax)
+                tmax = t;
+            if (i == 0 || t < tmin)
+                tmin = t;
+        }
+
+        out->temp_dc = tmax;
+        out->temp_min_dc = tmin;
+        out->temps = n;
+    }
 
     /* 5. 故障位，同时留一份影子给 read_faults */
     rc = afe_bq769_read_reg(d, BQ_REG_SYS_STAT, &d->status);
@@ -625,6 +654,15 @@ void afe_bq769_set_board(afe_bq769_t *d, const bms_afe_board_t *board)
         d->board = board;
 }
 
+int afe_bq769_set_temps(afe_bq769_t *d, uint8_t n)
+{
+    if (d == 0 || n == 0 || n > BMS_AFE_MAX_TEMPS)
+        return BMS_AFE_E_ARG;
+
+    d->temps = n;
+    return BMS_AFE_OK;
+}
+
 int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
                    uint8_t cells)
 {
@@ -639,6 +677,7 @@ int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
     d->board = 0;
     d->addr7 = 0x08;
     d->cells = cells;
+    d->temps = 1;             /* 默认只读 TS1，按实际接线再用 set_temps 调整 */
 
     d->shunt_mohm = 5;        /* 常见值，实机按板子改 */
     d->ov_mv = 4250;

@@ -561,6 +561,38 @@ static void test_auto_wake_and_sequence(void)
     check(r.sim.powered == 0, "full sequence powers down", r.sim.powered, 0);
 }
 
+
+static void test_temp_multi(void)
+{
+    rig_t r;
+    bms_afe_sample_t s;
+
+    printf("\nMultiple thermistors\n");
+
+    rig_setup(&r, 13);
+
+    /* 默认只读 TS1：最低值与最高值相同 */
+    bms_afe_read(&r.afe, &s);
+    check(s.temps == 1, "one channel by default", s.temps, 1);
+    check(s.temp_min_dc == s.temp_dc, "min equals max with one channel",
+          s.temp_min_dc, s.temp_dc);
+
+    /* 三路：25℃ / 45℃ / -5℃，最高与最低要分别取到 */
+    check(afe_bq769_set_temps(&r.drv, 3) == BMS_AFE_OK, "three channels", 0, 0);
+    afe_sim_set_ts_mv(&r.sim, 0, afe_bq769_temp_to_mv(250));
+    afe_sim_set_ts_mv(&r.sim, 1, afe_bq769_temp_to_mv(450));
+    afe_sim_set_ts_mv(&r.sim, 2, afe_bq769_temp_to_mv(-50));
+
+    check(bms_afe_read(&r.afe, &s) == BMS_AFE_OK, "read ok", 0, 0);
+    check(s.temps == 3, "three channels reported", s.temps, 3);
+    check(diff(s.temp_dc, 450) <= 3, "max is the hot channel", s.temp_dc, 450);
+    check(diff(s.temp_min_dc, -50) <= 3, "min is the cold channel", s.temp_min_dc, -50);
+
+    /* 路数越界必须拒绝，不能越界读寄存器 */
+    check(afe_bq769_set_temps(&r.drv, 0) == BMS_AFE_E_ARG, "zero rejected", 0, 0);
+    check(afe_bq769_set_temps(&r.drv, 4) == BMS_AFE_E_ARG, "too many rejected", 0, 0);
+}
+
 int main(void)
 {
     printf("=== afe_test ===\n");
@@ -574,6 +606,7 @@ int main(void)
     test_pack_13s();
     test_current();
     test_temp();
+    test_temp_multi();
     test_fet();
     test_faults();
     test_balance();

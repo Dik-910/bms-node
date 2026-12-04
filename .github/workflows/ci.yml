@@ -87,6 +87,12 @@ jobs:
           need "bal=0x0008"
           # 保护动作期间必须关掉均衡
           need "prot=2 .*bal=0x0000"
+          # 三路温感都读到了：tmin 与温差出现在日志里
+          need "tmin="
+          need "dt="
+          # 常温、无保护时充电与放电都必须放行
+          need "fet chg=1 dsg=1"
+          need "chg=1"
           # 关机进船模式
           need "ship mode on exit: entered"
           # 落盘必须发生在关断之前（进去就再也存不进东西了）

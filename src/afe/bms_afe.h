@@ -18,6 +18,12 @@
 /* 单个 AFE 能接的最大串数，BQ76940 是 15 串，留一点余量 */
 #define BMS_AFE_MAX_CELLS 16
 
+/*
+ * 最多几路外部温感。
+ * BQ76940 有 TS1/TS2/TS3 三个引脚，BQ76930 两个，BQ76920 一个。
+ */
+#define BMS_AFE_MAX_TEMPS 3
+
 /* 返回码 */
 #define BMS_AFE_OK        0
 #define BMS_AFE_E_ARG    (-1)   /* 参数或状态不合法 */
@@ -46,7 +52,17 @@ typedef struct
     uint16_t cell_mv[BMS_AFE_MAX_CELLS];  /* 每节电压，mV */
     uint32_t pack_mv;                     /* 整包电压，mV */
     int32_t  current_ma;                  /* 充电为正、放电为负，mA */
-    int16_t  temp_dc;                     /* 温度，0.1 ℃ */
+
+    /*
+     * 温度。temp_dc 是各路中的最高值，保留这个字段名是因为
+     * 过温保护与 SOC 都按最热的一节判断。
+     *
+     * temp_min_dc 供低温禁充使用：只要有一节低于阈值就不许充电，
+     * 用最高值判断会漏掉局部过冷。
+     */
+    int16_t  temp_dc;                     /* 最高单体温度，0.1 ℃ */
+    int16_t  temp_min_dc;                 /* 最低单体温度，0.1 ℃ */
+    uint8_t  temps;                       /* 有效路数，0 表示没有温度数据 */
     uint16_t faults;                      /* BMS_AFE_F_* 位或 */
 } bms_afe_sample_t;
 

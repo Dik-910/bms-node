@@ -76,6 +76,8 @@ typedef struct
 #define BQ_REG_VC1_HI     0x0C
 #define BQ_REG_BAT_HI     0x2A
 #define BQ_REG_TS1_HI     0x2C
+#define BQ_REG_TS2_HI     0x2E
+#define BQ_REG_TS3_HI     0x30
 #define BQ_REG_CC_HI      0x32
 #define BQ_REG_ADCGAIN1   0x50
 #define BQ_REG_ADCOFFSET  0x51
@@ -118,6 +120,7 @@ typedef struct
     const bms_afe_board_t *board;
     uint8_t    addr7;
     uint8_t    cells;
+    uint8_t    temps;         /* 外部温感路数，1..3；上电默认 1 */
 
     uint16_t   shunt_mohm;    /* 分流电阻，mΩ */
     uint16_t   ov_mv;         /* 单体过压保护阈值 */
@@ -148,6 +151,12 @@ int afe_bq769_bind(afe_bq769_t *d, const bms_i2c_t *i2c, void *i2c_ctx,
  * 之后 wake 会返回 E_ARG，而 init 也不会尝试自动唤醒。
  */
 void afe_bq769_set_board(afe_bq769_t *d, const bms_afe_board_t *board);
+
+/*
+ * 外部温感路数。按板的实际接线设置，不由串数推断 ——
+ * 15 串的板子也可能只焊了一路 NTC。
+ */
+int afe_bq769_set_temps(afe_bq769_t *d, uint8_t n);
 
 /* 操作表，可直接交给 bms_afe_init */
 const bms_afe_ops_t *afe_bq769_ops(void);

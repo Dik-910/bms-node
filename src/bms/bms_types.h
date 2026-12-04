@@ -38,6 +38,8 @@ typedef struct
     uint32_t pack_mv;      /* 包端电压，mV */
     int32_t  current_ma;   /* 充电为正、放电为负，mA */
     int16_t  temp_dc;      /* 最高单体温度，0.1℃ */
+    int16_t  temp_min_dc;  /* 最低单体温度，0.1℃；只有一路时与 temp_dc 相同 */
+    uint8_t  temps;        /* 温度路数，0 表示未知（按单点处理） */
 
     /*
      * 单节电压。cells_n 为 0 表示这一路没有单节数据（比如场景源、

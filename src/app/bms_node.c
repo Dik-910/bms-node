@@ -94,6 +94,10 @@ typedef struct
     uint16_t cell_max;
     uint16_t bal_mask;
     uint32_t corrections;
+    int16_t  temp_min_dc;
+    int16_t  dt_dc;
+    uint8_t  chg_allowed;
+    uint8_t  chg_inhibit;
     uint8_t  n_cells;
     uint16_t cells[BMS_AFE_MAX_CELLS];
 } app_state_t;
@@ -117,6 +121,12 @@ typedef struct
 static source_t g_src;
 
 static bms_balance_t g_bal;
+
+/* FET 输出。只在目标状态变化时写 I2C；失败后按 1 秒重试，避免刷总线 */
+static uint8_t  g_fet_valid;
+static uint8_t  g_fet_chg;
+static uint8_t  g_fet_dsg;
+static uint64_t g_fet_retry_ms;
 
 static const uint8_t g_vin[17] = "LSVBM1234567890A";
 
@@ -388,6 +398,48 @@ static int write_ship_command(const uint8_t *in, uint8_t len)
     return 0;
 }
 
+/* 0x010D：充电是否允许。低温禁充生效时为 0 */
+static int read_chg_allowed(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = s.chg_allowed ? 1 : 0;
+    *len = 1;
+    return 0;
+}
+
+/* 0x010E：最低单体温度，int16 大端，0.1℃ */
+static int read_temp_min(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    int16_t v;
+
+    snap_get(&s);
+    v = s.temp_min_dc;
+
+    out[0] = (uint8_t)((v >> 8) & 0xFF);
+    out[1] = (uint8_t)(v & 0xFF);
+    *len = 2;
+    return 0;
+}
+
+/* 0x010F：单体间温差，0.1℃。单路温感时为 0 */
+static int read_temp_delta(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    int16_t v;
+
+    snap_get(&s);
+    v = s.dt_dc;
+
+    out[0] = (uint8_t)((v >> 8) & 0xFF);
+    out[1] = (uint8_t)(v & 0xFF);
+    *len = 2;
+    return 0;
+}
+
 /* 0x010C：均衡掩码，bit i = 第 i+1 节 */
 static int read_balance_mask(uint8_t *out, uint8_t *len)
 {
@@ -536,6 +588,9 @@ static const uds_did_entry_t g_dids[] =
     {0x010A, 0, 0, read_cell_min,    0, UDS_SESSION_DEFAULT, 0},
     {0x010B, 0, 0, read_cell_max,    0, UDS_SESSION_DEFAULT, 0},
     {0x010C, 0, 0, read_balance_mask, 0, UDS_SESSION_DEFAULT, 0},
+    {0x010D, 0, 0, read_chg_allowed,  0, UDS_SESSION_DEFAULT, 0},
+    {0x010E, 0, 0, read_temp_min,     0, UDS_SESSION_DEFAULT, 0},
+    {0x010F, 0, 0, read_temp_delta,   0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
@@ -617,6 +672,10 @@ static void snap_publish(void)
     g_snap.cell_max       = g_cell_max;
     g_snap.bal_mask       = g_bal.mask;
     g_snap.corrections    = g_soc.corrections;
+    g_snap.temp_min_dc    = g_raw.temp_min_dc;
+    g_snap.dt_dc          = bms_prot_dt_dc(&g_prot);
+    g_snap.chg_allowed    = (uint8_t)bms_prot_charge_allowed(&g_prot);
+    g_snap.chg_inhibit    = (uint8_t)bms_prot_chg_inhibited(&g_prot);
     g_snap.n_cells        = g_cells;
 
     for (int i = 0; i < (int)g_cells && i < BMS_AFE_MAX_CELLS; i++)
@@ -692,6 +751,10 @@ static int source_init(source_t *src, int afe_mode)
     src->board = afe_sim_board(&src->sim);
     afe_bq769_set_board(&src->drv, &src->board);
 
+    /* 三路温感：BQ76940 的 TS1/TS2/TS3 */
+    if (afe_bq769_set_temps(&src->drv, 3) != BMS_AFE_OK)
+        return -1;
+
     return bms_afe_init(&src->afe, afe_bq769_ops(), &src->drv);
 }
 
@@ -730,7 +793,15 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
         }
 
         afe_sim_set_current(&src->sim, s.current_ma);
-        afe_sim_set_ts1_mv(&src->sim, afe_bq769_temp_to_mv(s.temp_dc));
+
+        /*
+         * 三路温感。TS1 跟随场景温度，另外两路给 ±0.3℃ 的微小偏差，
+         * 这样日志里能看到 tmin 与 dt 不是 0，同时不触发 10℃ 的温差告警。
+         * 真实板子上这三路来自不同位置的 NTC。
+         */
+        afe_sim_set_ts_mv(&src->sim, 0, afe_bq769_temp_to_mv(s.temp_dc));
+        afe_sim_set_ts_mv(&src->sim, 1, afe_bq769_temp_to_mv((int16_t)(s.temp_dc + 3)));
+        afe_sim_set_ts_mv(&src->sim, 2, afe_bq769_temp_to_mv((int16_t)(s.temp_dc - 3)));
 
         if (bms_afe_read(&src->afe, &a) != BMS_AFE_OK)
             return s;      /* 读失败退回场景值，不让主循环卡住 */
@@ -738,6 +809,8 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
         s.pack_mv = a.pack_mv;
         s.current_ma = a.current_ma;
         s.temp_dc = a.temp_dc;
+        s.temp_min_dc = a.temp_min_dc;
+        s.temps = a.temps;
 
         /*
          * 单节电压随采样一起交给业务层。
@@ -804,6 +877,40 @@ void bms_app_sample(void)
 
     bms_prot_step(&g_prot, &g_raw, &g_filt, dt);
     bms_dtc_sync(&g_dtcs, g_prot.faults, (uint32_t)now);
+
+    /*
+     * FET 输出。
+     *
+     * 保护状态决定总开关，低温禁充只关充电管 —— 两者必须分开：
+     * 0℃ 以下可以放电，但充电会在负极析锂。
+     *
+     * 只在目标状态变化时写 I2C：每 10ms 写一次既没必要，
+     * 也会把总线错误淹没在正常写里。失败按 1 秒重试。
+     */
+    if (g_src.afe_mode)
+    {
+        int closed = (bms_prot_relay(&g_prot) == BMS_RELAY_CLOSED);
+        uint8_t chg = (uint8_t)(closed && bms_prot_charge_allowed(&g_prot));
+        uint8_t dsg = (uint8_t)closed;
+
+        if ((!g_fet_valid || chg != g_fet_chg || dsg != g_fet_dsg) &&
+            (!g_fet_valid || now - g_fet_retry_ms >= 1000u))
+        {
+            g_fet_retry_ms = now;
+
+            if (bms_afe_set_fet(&g_src.afe, chg, dsg) == BMS_AFE_OK)
+            {
+                printf("[bms] t=%5llums  fet chg=%u dsg=%u%s\n",
+                       (unsigned long long)(now - g_t0), chg, dsg,
+                       bms_prot_chg_inhibited(&g_prot) ? " (low temp charge inhibit)" : "");
+                fflush(stdout);
+
+                g_fet_valid = 1;
+                g_fet_chg = chg;
+                g_fet_dsg = dsg;
+            }
+        }
+    }
 
     snap_publish();
 
@@ -902,12 +1009,14 @@ void bms_app_maint(void)
 
     if (now - g_last_log >= 1000)
     {
-        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X\n",
+        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  tmin=%3d.%dC dt=%d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X chg=%u\n",
                (unsigned long long)(now - g_t0),
                st.pack_mv, st.current_ma,
                st.temp_dc / 10, (st.temp_dc < 0 ? -st.temp_dc : st.temp_dc) % 10,
+               st.temp_min_dc / 10, (st.temp_min_dc < 0 ? -st.temp_min_dc : st.temp_min_dc) % 10,
+               st.dt_dc / 10, (st.dt_dc < 0 ? -st.dt_dc : st.dt_dc) % 10,
                st.soc, st.prot_state, st.prot_faults,
-               (unsigned)st.corrections, (unsigned)st.bal_mask);
+               (unsigned)st.corrections, (unsigned)st.bal_mask, st.chg_allowed);
         fflush(stdout);
         g_last_log = now;
     }

@@ -85,6 +85,13 @@ void bms_prot_default_cfg(bms_prot_cfg_t *cfg)
     cfg->ut_prot_dc = -100;    /* −10℃ */
     cfg->hyst_dc    = 20;      /* 2℃ */
 
+    /*
+     * 充电许可低于 UT_WARN 一档：0℃ 以下禁止充电，但 −10℃ 才整体保护。
+     * 两档之间是「可以放电、不能充电」，这正是低温工况应有的行为。
+     */
+    cfg->chg_min_dc = 0;
+    cfg->dt_warn_dc = 100;     /* 单体间 10℃ */
+
     cfg->recover_delay_ms = 10000u;  /* 10 秒 */
 }
 
@@ -248,6 +255,55 @@ bms_prot_state_t bms_prot_step(bms_prot_t *p, const bms_sample_t *raw,
         f = (uint16_t)(f | BMS_F_UT_PROT);
     }
 
+    /*
+     * ---- 单体间温差 ----
+     *
+     * 只有一路温感时不判：最大值与最小值是同一个数，温差恒为 0。
+     * 多路时用于发现冷却不均、接触不良这类问题；它是告警而不是保护，
+     * 因为温差本身不会立刻损坏电芯，但持续存在会加速局部老化。
+     */
+    {
+        int16_t dt = 0;
+
+        if (raw->temps >= 2)
+            dt = (int16_t)(raw->temp_dc - raw->temp_min_dc);
+
+        p->dt_dc = dt;
+
+        if (f & BMS_F_DT_WARN)
+        {
+            if (dt + p->cfg.hyst_dc < p->cfg.dt_warn_dc)
+                f = (uint16_t)(f & ~BMS_F_DT_WARN);
+        }
+        else if (raw->temps >= 2 && dt >= p->cfg.dt_warn_dc)
+        {
+            f = (uint16_t)(f | BMS_F_DT_WARN);
+        }
+    }
+
+    /*
+     * ---- 低温禁充 ----
+     *
+     * 用最低单体温度，不用最高值：局部过冷的那一节同样会析锂。
+     * 门槛与释放之间留迟滞，避免在 0℃ 附近反复开关充电管。
+     * 没有温度数据（temps == 0）时不锁存 —— 宁可依赖 AFE 的硬件保护，
+     * 也不能因为传感器缺失就永久禁止充电。
+     */
+    if (raw->temps != 0)
+    {
+        int16_t tmin = (raw->temps >= 2) ? raw->temp_min_dc : raw->temp_dc;
+
+        if (!p->chg_inhibit)
+        {
+            if (tmin < p->cfg.chg_min_dc)
+                p->chg_inhibit = 1;
+        }
+        else if (tmin > (int16_t)(p->cfg.chg_min_dc + p->cfg.hyst_dc))
+        {
+            p->chg_inhibit = 0;
+        }
+    }
+
     p->faults = f;
 
     has_warn = (f & BMS_F_WARN_MASK) != 0;
@@ -370,6 +426,7 @@ const char *bms_prot_fault_name(uint16_t bit)
     case BMS_F_OD_WARN: return "OD_WARN";
     case BMS_F_OT_WARN: return "OT_WARN";
     case BMS_F_UT_WARN: return "UT_WARN";
+    case BMS_F_DT_WARN: return "DT_WARN";
     case BMS_F_OV_PROT: return "OV_PROT";
     case BMS_F_UV_PROT: return "UV_PROT";
     case BMS_F_OC_PROT: return "OC_PROT";
@@ -378,4 +435,22 @@ const char *bms_prot_fault_name(uint16_t bit)
     case BMS_F_UT_PROT: return "UT_PROT";
     default: return "?";
     }
+}
+
+int bms_prot_charge_allowed(const bms_prot_t *p)
+{
+    if (p == 0)
+        return 1;
+
+    return p->chg_inhibit ? 0 : 1;
+}
+
+int bms_prot_chg_inhibited(const bms_prot_t *p)
+{
+    return (p != 0) ? p->chg_inhibit : 0;
+}
+
+int16_t bms_prot_dt_dc(const bms_prot_t *p)
+{
+    return (p != 0) ? p->dt_dc : 0;
 }

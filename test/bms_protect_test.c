@@ -457,6 +457,95 @@ static void test_cell_corrupt_count_ignored(void)
     check(p.faults == 0, "no faults from garbage", p.faults, 0);
 }
 
+
+/*
+ * 低温禁充：0℃ 以下只关充电管，放电照常。
+ * 与 UT_PROT 的区别是：−10℃ 才整体保护，两者之间是「能放不能充」。
+ */
+static void test_charge_inhibit(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nLow temperature charge inhibit\n");
+
+    bms_prot_init(&p, 0);
+
+    /* 最高 2℃、最低 −5℃：不触发过温/欠温告警，但必须禁充 */
+    s = mk(42000, 0, 20);
+    s.temp_min_dc = -50;
+    s.temps = 2;
+
+    step(&p, s, 1, 100);
+
+    check(bms_prot_chg_inhibited(&p) == 1, "charging inhibited below 0 C",
+          bms_prot_chg_inhibited(&p), 1);
+    check(bms_prot_charge_allowed(&p) == 0, "charge not allowed",
+          bms_prot_charge_allowed(&p), 0);
+    check(bms_prot_relay(&p) == BMS_RELAY_CLOSED, "discharge path stays closed",
+          0, 0);
+    check(p.state == BMS_PROT_NORMAL, "no protection trip", p.state, BMS_PROT_NORMAL);
+
+    /* 回到 1℃：仍在迟滞带内，不能解除 */
+    s.temp_min_dc = 10;
+    step(&p, s, 1, 100);
+    check(bms_prot_chg_inhibited(&p) == 1, "hysteresis holds at 1 C",
+          bms_prot_chg_inhibited(&p), 1);
+
+    /* 3℃：高于门槛 + 2℃ 迟滞，解除 */
+    s.temp_min_dc = 30;
+    step(&p, s, 1, 100);
+    check(bms_prot_chg_inhibited(&p) == 0, "released above threshold + hysteresis",
+          bms_prot_chg_inhibited(&p), 0);
+
+    /*
+     * 没有温度数据时不锁存：传感器缺失不能让整包永久不能充电，
+     * 那种情况下应依赖 AFE 的硬件保护。
+     */
+    bms_prot_init(&p, 0);
+    s = mk(42000, 0, -50);
+    s.temps = 0;
+    step(&p, s, 1, 100);
+    check(bms_prot_chg_inhibited(&p) == 0, "no temperature data does not latch",
+          bms_prot_chg_inhibited(&p), 0);
+}
+
+/* 单体间温差：多路温感才有意义，单点必须恒为 0 */
+static void test_temperature_delta(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+
+    printf("\nCell temperature difference\n");
+
+    bms_prot_init(&p, 0);
+
+    s = mk(42000, 0, 300);
+    s.temp_min_dc = 150;
+    s.temps = 2;
+    step(&p, s, 1, 100);
+
+    check((p.faults & BMS_F_DT_WARN) != 0, "15 C difference warns",
+          p.faults & BMS_F_DT_WARN, BMS_F_DT_WARN);
+    check(bms_prot_dt_dc(&p) == 150, "delta reported", bms_prot_dt_dc(&p), 150);
+
+    /* 5℃：低于门槛 − 迟滞，清除 */
+    s.temp_min_dc = 250;
+    step(&p, s, 1, 100);
+    check((p.faults & BMS_F_DT_WARN) == 0, "clears with hysteresis",
+          p.faults & BMS_F_DT_WARN, 0);
+
+    /* 单路：温差恒为 0，不产生告警 */
+    bms_prot_init(&p, 0);
+    s = mk(42000, 0, 300);
+    s.temp_min_dc = 300;
+    s.temps = 1;
+    step(&p, s, 1, 100);
+    check(p.faults == 0, "single sensor never warns", p.faults, 0);
+    check(bms_prot_dt_dc(&p) == 0, "single sensor delta is zero",
+          bms_prot_dt_dc(&p), 0);
+}
+
 int main(void)
 {
     printf("=== bms_protect_test ===\n");
@@ -473,6 +562,8 @@ int main(void)
     test_cell_uv_under_normal_pack();
     test_cell_absent_falls_back();
     test_cell_corrupt_count_ignored();
+    test_charge_inhibit();
+    test_temperature_delta();
 
     printf("\nResult: %d checks, %d failed\n", g_total, g_fail);
     return g_fail == 0 ? 0 : 1;

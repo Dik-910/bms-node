@@ -25,7 +25,7 @@ typedef struct
     uint8_t  cells;
     uint16_t cell_mv[BMS_AFE_MAX_CELLS];     /* 每节真值 */
     int32_t  current_ma;                     /* 真值，充电为正 */
-    int32_t  ts1_mv;                         /* 热敏电阻两端电压真值 */
+    int32_t  ts_mv[BMS_AFE_MAX_TEMPS];       /* 各路热敏电阻两端电压真值 */
     uint16_t shunt_mohm;
 
     /*
@@ -60,6 +60,7 @@ void afe_sim_init(afe_sim_t *s, uint8_t cells);
 void afe_sim_set_cell(afe_sim_t *s, uint8_t idx, uint16_t mv);
 void afe_sim_set_current(afe_sim_t *s, int32_t ma);
 void afe_sim_set_ts1_mv(afe_sim_t *s, int32_t mv);
+void afe_sim_set_ts_mv(afe_sim_t *s, uint8_t idx, int32_t mv);
 void afe_sim_set_faults(afe_sim_t *s, uint8_t bits);
 
 /* 取一份传输层实现，交给 afe_bq769_bind 的第二个参数 */

@@ -111,12 +111,14 @@ static void sim_refresh(afe_sim_t *s)
         s->regs[BQ_REG_BAT_HI + 1] = (uint8_t)(code & 0xFFu);
     }
 
-    /* 热敏电阻两端电压 */
+    /* 热敏电阻两端电压。三路连续排列，驱动可以一次读完 */
+    for (uint8_t i = 0; i < BMS_AFE_MAX_TEMPS; i++)
     {
-        uint16_t code = clamp14(s->ts1_mv * 1000 / gain);
+        uint16_t code = clamp14(s->ts_mv[i] * 1000 / gain);
+        uint8_t reg = (uint8_t)(BQ_REG_TS1_HI + i * 2);
 
-        s->regs[BQ_REG_TS1_HI]     = (uint8_t)((code >> 8) & 0x3Fu);
-        s->regs[BQ_REG_TS1_HI + 1] = (uint8_t)(code & 0xFFu);
+        s->regs[reg]     = (uint8_t)((code >> 8) & 0x3Fu);
+        s->regs[reg + 1] = (uint8_t)(code & 0xFFu);
     }
 
     /* 库伦计数：驱动按瞬时电流解释，这里做反算 */
@@ -278,7 +280,8 @@ void afe_sim_init(afe_sim_t *s, uint8_t cells)
     s->cells = (cells != 0 && cells <= BMS_AFE_MAX_CELLS) ? cells : 5;
     s->shunt_mohm = 5;
     s->current_ma = 0;
-    s->ts1_mv = 1650;              /* 25 ℃，10 kΩ 与 10 kΩ 分压 */
+    for (uint8_t i = 0; i < BMS_AFE_MAX_TEMPS; i++)
+        s->ts_mv[i] = 1650;        /* 25 ℃，10 kΩ 与 10 kΩ 分压 */
     s->powered = 1;
 
     for (int i = 0; i < (int)s->cells; i++)
@@ -310,10 +313,15 @@ void afe_sim_set_current(afe_sim_t *s, int32_t ma)
 
 void afe_sim_set_ts1_mv(afe_sim_t *s, int32_t mv)
 {
-    if (s == 0)
+    afe_sim_set_ts_mv(s, 0, mv);
+}
+
+void afe_sim_set_ts_mv(afe_sim_t *s, uint8_t idx, int32_t mv)
+{
+    if (s == 0 || idx >= BMS_AFE_MAX_TEMPS)
         return;
 
-    s->ts1_mv = mv;
+    s->ts_mv[idx] = mv;
 }
 
 void afe_sim_set_faults(afe_sim_t *s, uint8_t bits)
