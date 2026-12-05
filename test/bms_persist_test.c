@@ -470,6 +470,106 @@ static void test_v1_blob_still_readable(void)
     }
 }
 
+
+/*
+ * 回流后的容量必须与锚点一起存。
+ * 只存锚点不存 q，重启后会拿标称容量去解释一个按实际容量算出来的锚点，
+ * SOC 立刻偏掉 —— 这就是「换容量等于换坐标系」。
+ */
+static void test_capacity_survives(void)
+{
+    board_t b;
+
+    printf("\nCapacity survives reboot\n");
+    fresh_file();
+
+    board_boot(&b, 0, 1000);
+
+    for (int i = 0; i < 3600; i++)
+        bms_soc_step(&b.soc, -10000, 42000, 250, 1000);
+
+    check(bms_soc_get(&b.soc) == 700, "soc before capacity change",
+          bms_soc_get(&b.soc), 700);
+
+    check(bms_soc_set_capacity(&b.soc, 80000) == 0, "capacity applied", 0, 0);
+    check(bms_soc_get(&b.soc) == 700, "soc unchanged by the change",
+          bms_soc_get(&b.soc), 700);
+
+    board_shutdown(&b, 2000);
+
+    {
+        board_t b2;
+
+        check(board_boot(&b2, 0, 3000) == 0, "reboot succeeds", 0, 0);
+        check(b2.soc.q_mah == 80000, "capacity restored", b2.soc.q_mah, 80000);
+        check(bms_soc_get(&b2.soc) == 700, "soc restored in the same coordinates",
+              bms_soc_get(&b2.soc), 700);
+
+        board_shutdown(&b2, 4000);
+    }
+}
+
+/*
+ * v2 的 SOC 段只有 16 字节，没有 q 字段。
+ * v3 解析器必须照常接受，沿用以配置为准的标称容量。
+ */
+static void test_v2_blob_still_readable(void)
+{
+    board_t b;
+    nvm_file_ctx_t f;
+    nvm_store_t st;
+    uint8_t buf[1024];
+    const uint8_t *data;
+    uint16_t len = 0;
+    int wrote = 0;
+
+    printf("\nVersion 2 blob is still readable\n");
+    fresh_file();
+
+    board_boot(&b, 0, 1000);
+    b.soc.soc0_permille = 600;
+    b.soc.charge_ma_ms = 0;
+    board_shutdown(&b, 2000);
+
+    if (nvm_file_open(&f, NVM_PATH, NVM_SIZE) == 0)
+    {
+        if (nvm_store_mount(&st, nvm_file_dev(&f)) == 0)
+        {
+            data = nvm_store_data(&st, &len);
+            if (data != 0 && len > 0)
+            {
+                uint32_t soc_len = (uint32_t)get_u16(&data[1]);
+                uint32_t tail = (uint32_t)len - (3u + soc_len);
+
+                memcpy(buf, data, len);
+
+                /* 去掉 v3 的 q 字段，SOC 段缩回 16 字节，版本改回 2 */
+                memmove(&buf[3u + 16u], &buf[3u + soc_len], tail);
+                put_u16(&buf[1], 16);
+                buf[0] = 2u;
+
+                wrote = (nvm_store_save(&st, buf, (uint16_t)(3u + 16u + tail)) == 0);
+            }
+        }
+        nvm_file_close(&f);
+    }
+
+    check(wrote == 1, "v2 blob written", wrote, 1);
+
+    {
+        board_t b2;
+
+        check(board_boot(&b2, 0, 3000) == 0, "boot on v2 data", 0, 0);
+        check(b2.persist.loaded == 1, "v2 accepted as valid", b2.persist.loaded, 1);
+        check(bms_soc_get(&b2.soc) == 600, "soc anchor survived",
+              bms_soc_get(&b2.soc), 600);
+        check(b2.soc.q_mah == 100000, "old data uses the configured capacity",
+              b2.soc.q_mah, 100000);
+
+        board_shutdown(&b2, 4000);
+    }
+}
+
 int main(void)
 {
     printf("=== bms_persist_test ===\n");
@@ -482,6 +582,8 @@ int main(void)
     test_bad_anchor();
     test_write_throttle();
     test_reset();
+    test_capacity_survives();
+    test_v2_blob_still_readable();
     test_soh_survives();
     test_v1_blob_still_readable();
 

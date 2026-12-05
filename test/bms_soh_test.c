@@ -260,6 +260,41 @@ static void test_export_import(void)
     check(bms_soh_get(&b) == 1000, "falls back to full", bms_soh_get(&b), 1000);
 }
 
+
+/*
+ * 容量回流判定：学习次数够 + 差异超过 2% 才更新 SOC。
+ * 每次更新都会把积分电荷清零，轻微差异不值得付这个代价。
+ */
+static void test_pending_capacity(void)
+{
+    bms_soh_t s;
+    uint32_t q = 0;
+
+    printf("\nCapacity feedback decision\n");
+
+    bms_soh_init(&s, 100000);
+
+    check(bms_soh_pending_capacity(&s, 100000, &q) == 0, "nothing learned yet", 0, 0);
+
+    /* 只学过一次：误差最大，不回流 */
+    s.q_est_mah = 90000;
+    s.learns = 1;
+    check(bms_soh_pending_capacity(&s, 100000, &q) == 0, "one learn is not enough", 0, 0);
+
+    /* 学过两次，但只差 1%：低于门槛 */
+    s.learns = 2;
+    s.q_est_mah = 99000;
+    check(bms_soh_pending_capacity(&s, 100000, &q) == 0, "1 percent is below threshold", 0, 0);
+
+    /* 差 5%：回流 */
+    s.q_est_mah = 95000;
+    check(bms_soh_pending_capacity(&s, 100000, &q) == 1, "5 percent triggers update", 0, 0);
+    check(q == 95000, "proposed capacity", q, 95000);
+
+    /* 已经在用这个值：不重复更新 */
+    check(bms_soh_pending_capacity(&s, 95000, &q) == 0, "already applied", 0, 0);
+}
+
 int main(void)
 {
     printf("=== bms_soh_test ===\n");
@@ -272,6 +307,7 @@ int main(void)
     test_reject_implausible();
     test_short_span_ignored();
     test_export_import();
+    test_pending_capacity();
 
     printf("\nResult: %d checks, %d failed\n", g_total, g_fail);
     return g_fail == 0 ? 0 : 1;

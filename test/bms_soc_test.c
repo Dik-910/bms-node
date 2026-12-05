@@ -360,6 +360,48 @@ static void test_cold_rest_requirement(void)
     check(s.corrections == 1, "5 min is enough at 25 C", s.corrections, 1);
 }
 
+
+/*
+ * 容量切换：换 q 等于换坐标系，必须把基准点挪到当前 SOC、电荷清零。
+ * 否则历史电荷会按新容量重新解释，读数立刻跳变。
+ */
+static void test_set_capacity(void)
+{
+    bms_soc_t s;
+    bms_soc_cfg_t cfg;
+
+    printf("\nCapacity change\n");
+
+    bms_soc_default_cfg(&cfg);
+    bms_soc_init(&s, &cfg, 100000, 13, 500);
+
+    /* 充 10 Ah：100 Ah 的 10%，SOC 500 -> 600 */
+    for (int i = 0; i < 3600; i++)
+        bms_soc_step(&s, 10000, PACK_MV_3300, 250, 1000);
+
+    check(bms_soc_get(&s) == 600, "10 Ah on 100 Ah adds 100 permille",
+          bms_soc_get(&s), 600);
+
+    /* 换成 50 Ah：读数必须保持不变，电荷清零 */
+    check(bms_soc_set_capacity(&s, 50000) == 0, "capacity changed", 0, 0);
+    check(bms_soc_get(&s) == 600, "soc continuous across the change",
+          bms_soc_get(&s), 600);
+    check(s.charge_ma_ms == 0, "charge reset at new anchor", s.charge_ma_ms, 0);
+
+    /* 同样再充 10 Ah：50 Ah 的 20%，SOC 600 -> 800 */
+    for (int i = 0; i < 3600; i++)
+        bms_soc_step(&s, 10000, PACK_MV_3300, 250, 1000);
+
+    check(bms_soc_get(&s) == 800, "10 Ah on 50 Ah adds 200 permille",
+          bms_soc_get(&s), 800);
+
+    /* 非法容量整笔拒绝，状态不变 */
+    check(bms_soc_set_capacity(&s, 0) == -1, "zero capacity rejected", 0, 0);
+    check(bms_soc_set_capacity(&s, 2000000) == -1, "absurd capacity rejected", 0, 0);
+    check(bms_soc_get(&s) == 800, "rejected change leaves soc alone",
+          bms_soc_get(&s), 800);
+}
+
 int main(void)
 {
     printf("=== bms_soc_test ===\n");
@@ -370,6 +412,7 @@ int main(void)
     test_ocv_correction_happy();
     test_ocv_correction_gated();
     test_drift_without_correction();
+    test_set_capacity();
     test_low_temp_discharge();
     test_low_temp_charge();
     test_temp_step_no_jump();

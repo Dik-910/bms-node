@@ -442,6 +442,19 @@ static int read_temp_delta(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x0112：当前使用的容量，mAh */
+static int read_q_used(uint8_t *out, uint8_t *len)
+{
+    uint32_t v = g_soc.q_mah;
+
+    out[0] = (uint8_t)((v >> 24) & 0xFF);
+    out[1] = (uint8_t)((v >> 16) & 0xFF);
+    out[2] = (uint8_t)((v >> 8) & 0xFF);
+    out[3] = (uint8_t)(v & 0xFF);
+    *len = 4;
+    return 0;
+}
+
 /* 0x0110 / 0x0111：允许充电 / 放电电流，int32 大端，mA */
 static int read_chg_limit(uint8_t *out, uint8_t *len)
 {
@@ -626,6 +639,7 @@ static const uds_did_entry_t g_dids[] =
     {0x010F, 0, 0, read_temp_delta,   0, UDS_SESSION_DEFAULT, 0},
     {0x0110, 0, 0, read_chg_limit,    0, UDS_SESSION_DEFAULT, 0},
     {0x0111, 0, 0, read_dsg_limit,    0, UDS_SESSION_DEFAULT, 0},
+    {0x0112, 0, 0, read_q_used,       0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
@@ -909,6 +923,27 @@ void bms_app_sample(void)
 
         bms_soh_step(&g_soh, g_raw.current_ma, bms_soc_get(&g_soc),
                      g_soc.corrections != corr_before, dt);
+    }
+
+    /*
+     * SOH 学到的容量回流。
+     *
+     * 只在学习次数足够、且与当前使用值差 2% 以上时更新。
+     * bms_soc_set_capacity 会把基准点挪到当前 SOC、电荷清零，
+     * 所以 SOC 读数连续，只是之后的积分按新容量算。
+     */
+    {
+        uint32_t q_new;
+        uint32_t q_old = g_soc.q_mah;
+
+        if (bms_soh_pending_capacity(&g_soh, q_old, &q_new) &&
+            bms_soc_set_capacity(&g_soc, q_new) == 0)
+        {
+            printf("[bms] t=%5llums  soh: capacity applied, %u -> %u mAh\n",
+                   (unsigned long long)(now - g_t0),
+                   (unsigned)q_old, (unsigned)q_new);
+            fflush(stdout);
+        }
     }
 
     bms_prot_step(&g_prot, &g_raw, &g_filt, dt);

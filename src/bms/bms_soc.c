@@ -325,6 +325,7 @@ int bms_soc_export(const bms_soc_t *s, bms_soc_state_t *out)
     out->soc0_permille = s->soc0_permille;
     out->charge_ma_ms  = s->charge_ma_ms;
     out->corrections   = s->corrections;
+    out->q_mah         = s->q_mah;
 
     return 0;
 }
@@ -337,6 +338,19 @@ int bms_soc_import(bms_soc_t *s, const bms_soc_state_t *in)
     if (in->soc0_permille < 0 || in->soc0_permille > BMS_SOC_MAX_PERMILLE)
         return -1;
 
+    /*
+     * 先恢复容量，再恢复锚点。导入是「原样还原」，不做重新定基准 ——
+     * 锚点本来就是按下这个 q 算出来的。
+     * q_mah 为 0 表示旧版本数据，保持当前配置值。
+     */
+    if (in->q_mah != 0)
+    {
+        if (in->q_mah < 1000u || in->q_mah > 1000000u)
+            return -1;
+
+        s->q_mah = in->q_mah;
+    }
+
     s->soc0_permille = in->soc0_permille;
     s->charge_ma_ms  = in->charge_ma_ms;
     s->corrections   = in->corrections;
@@ -348,5 +362,25 @@ int bms_soc_import(bms_soc_t *s, const bms_soc_state_t *in)
      * since_fix_ms 保持 init 给的 min_interval，上电时若确实静置够久，
      * 这一次 OCV 修正是可信的，也是拿到基准的最好时机。
      */
+    return 0;
+}
+
+int bms_soc_set_capacity(bms_soc_t *s, uint32_t q_mah)
+{
+    int32_t now;
+
+    if (s == 0 || q_mah < 1000u || q_mah > 1000000u)
+        return -1;
+
+    if (q_mah == s->q_mah)
+        return 0;
+
+    /* 先按旧容量算出当前 SOC，把它作为新坐标系的原点 */
+    now = soc_compute(s);
+
+    s->q_mah = q_mah;
+    s->soc0_permille = now;
+    s->charge_ma_ms = 0;
+
     return 0;
 }

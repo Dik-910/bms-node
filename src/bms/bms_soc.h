@@ -105,6 +105,15 @@ typedef struct
     int32_t  soc0_permille;
     int64_t  charge_ma_ms;
     uint32_t corrections;
+
+    /*
+     * 保存锚点时正在使用的容量。0 表示旧版本数据没有这个字段，
+     * 恢复时沿用以配置为准的标称值。
+     *
+     * 它必须与锚点一起存：soc0 只有配上当时的 q 才有意义，
+     * 换 q 等于换坐标系，历史 charge 会全部失真。
+     */
+    uint32_t q_mah;
 } bms_soc_state_t;
 
 /* 导出当前状态。s 或 out 为空返回 -1 */
@@ -118,5 +127,14 @@ int bms_soc_export(const bms_soc_t *s, bms_soc_state_t *out);
  * q_mah / cells / cfg 属于配置，不由这里恢复。
  */
 int bms_soc_import(bms_soc_t *s, const bms_soc_state_t *in);
+
+/*
+ * 运行中更换容量。用于 SOH 学到的实际容量回流。
+ *
+ * 换容量等于换坐标系，必须同时把基准点挪到当前 SOC、电荷清零，
+ * 否则历史电荷会按新容量重新解释，SOC 立刻跳变。
+ * 返回 0 表示成功，-1 表示参数不合法或 s 为空。
+ */
+int bms_soc_set_capacity(bms_soc_t *s, uint32_t q_mah);
 
 #endif

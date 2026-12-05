@@ -179,3 +179,26 @@ int bms_soh_import(bms_soh_t *s, const bms_soh_state_t *in)
 
     return 0;
 }
+
+int bms_soh_pending_capacity(const bms_soh_t *s, uint32_t q_used,
+                             uint32_t *q_out)
+{
+    int64_t diff;
+
+    if (s == 0 || q_out == 0 || s->q_est_mah == 0 || q_used == 0)
+        return 0;
+
+    if (s->learns < BMS_SOH_MIN_LEARNS_FOR_APPLY)
+        return 0;
+
+    diff = (int64_t)s->q_est_mah - (int64_t)q_used;
+    if (diff < 0)
+        diff = -diff;
+
+    /* diff / 标称 < 2% 时不更新 */
+    if (diff * 1000 < (int64_t)s->q_rated_mah * BMS_SOH_Q_APPLY_PERMILLE)
+        return 0;
+
+    *q_out = s->q_est_mah;
+    return 1;
+}

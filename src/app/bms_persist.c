@@ -59,7 +59,8 @@ static uint64_t get_u64(const uint8_t *p)
 
 /* ---------------- 打包 ---------------- */
 
-#define SOC_WIRE_SIZE 16u   /* soc0(4) + charge(8) + corrections(4) */
+#define SOC_WIRE_MIN  16u   /* v1/v2：soc0(4) + charge(8) + corrections(4) */
+#define SOC_WIRE_SIZE 20u   /* v3 起增加 q(4) */
 #define SOH_WIRE_SIZE 12u   /* q_est(4) + throughput(8) */
 #define PARAM_WIRE_SIZE 4u
 
@@ -93,6 +94,8 @@ static int pack(bms_persist_t *p, uint8_t *buf, uint16_t size)
     put_u64(&buf[pos], (uint64_t)p->soc->charge_ma_ms);
     pos += 8;
     put_u32(&buf[pos], p->soc->corrections);
+    pos += 4;
+    put_u32(&buf[pos], p->soc->q_mah);
     pos += 4;
 
     put_u16(&buf[pos], (uint16_t)PARAM_WIRE_SIZE);
@@ -212,13 +215,15 @@ static int unpack(bms_persist_t *p, const uint8_t *buf, uint16_t len)
 
     /* ---- 到这里结构可信，才开始覆盖运行态 ---- */
 
-    if (soc_len >= SOC_WIRE_SIZE)
+    if (soc_len >= SOC_WIRE_MIN)
     {
         bms_soc_state_t st;
 
         st.soc0_permille = (int32_t)get_u32(&buf[soc_off]);
         st.charge_ma_ms  = (int64_t)get_u64(&buf[soc_off + 4]);
         st.corrections   = get_u32(&buf[soc_off + 12]);
+        /* 旧版本没有这一段：0 表示沿用配置的标称容量 */
+        st.q_mah         = (soc_len >= SOC_WIRE_SIZE) ? get_u32(&buf[soc_off + 16]) : 0u;
 
         if (bms_soc_import(p->soc, &st) != 0)
             return -1;
@@ -281,6 +286,7 @@ static uint32_t state_signature(const bms_persist_t *p)
     uint32_t h = 2166136261u;
 
     h = mix(h, (uint32_t)p->soc->soc0_permille);
+    h = mix(h, p->soc->q_mah);
     h = mix(h, soc_bucket(p->soc));
     h = mix(h, p->soc->corrections);
     h = mix(h, p->params.ov_mv);

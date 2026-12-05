@@ -30,6 +30,15 @@
 #define BMS_SOH_Q_MIN_RATIO 3     /* 0.3 倍 */
 #define BMS_SOH_Q_MAX_RATIO 15    /* 1.5 倍 */
 
+/*
+ * 回流门槛：学习值与当前使用值相差超过标称的 2% 才更新 SOC 的容量。
+ * 小于这个差异时改容量只会引入抖动，收益抵不过风险。
+ */
+#define BMS_SOH_Q_APPLY_PERMILLE 20
+
+/* 至少成功学习几次才允许回流。第一次样本的误差最大 */
+#define BMS_SOH_MIN_LEARNS_FOR_APPLY 2
+
 typedef struct
 {
     uint32_t q_rated_mah;      /* 标称容量 */
@@ -74,6 +83,18 @@ uint32_t bms_soh_efc_milli(const bms_soh_t *s);
 
 /* 累计吞吐量，mAh，供上报 */
 uint32_t bms_soh_throughput_mah(const bms_soh_t *s);
+
+/*
+ * 是否应当把学到的容量回流给 SOC。
+ *
+ * q_used 是 SOC 当前使用的容量。返回 1 时把 q_out 交给
+ * bms_soc_set_capacity；返回 0 表示不更新。
+ *
+ * 判断依据是「学习次数足够」且「差异超过门槛」：第一次学习误差最大，
+ * 轻微的差异不值得改坐标系 —— 每次改都会把积分电荷清零。
+ */
+int bms_soh_pending_capacity(const bms_soh_t *s, uint32_t q_used,
+                             uint32_t *q_out);
 
 int bms_soh_export(const bms_soh_t *s, bms_soh_state_t *out);
 int bms_soh_import(bms_soh_t *s, const bms_soh_state_t *in);
