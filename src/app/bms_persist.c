@@ -341,9 +341,14 @@ static int do_save(bms_persist_t *p, uint32_t now_ms)
 
 /* ---------------- 对外接口 ---------------- */
 
-static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
-                         bms_soc_t *soc, bms_soh_t *soh,
-                         const bms_persist_params_t *def, uint32_t now_ms)
+/*
+ * 挂载参数区。返回 void 是刻意的：数据缺失或读不懂都不算失败 ——
+ * 两种情况都回默认值并重写一份，节点照常启动。
+ * 掉电后起不来，比带着默认阈值跑更糟。
+ */
+static void persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
+                          bms_soc_t *soc, bms_soh_t *soh,
+                          const bms_persist_params_t *def, uint32_t now_ms)
 {
     const uint8_t *data;
     uint16_t len = 0;
@@ -362,7 +367,7 @@ static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
     {
         /* 首次上电或两页都坏：立刻写一份默认值，下次至少能读到结构正确的东西 */
         do_save(p, now_ms);
-        return 0;
+        return;
     }
 
     restored = unpack(p, data, len);
@@ -375,15 +380,13 @@ static int persist_mount(bms_persist_t *p, nvm_store_t *nvm, dtc_store_t *dtcs,
          */
         p->params = *def;
         do_save(p, now_ms);
-        return 0;
+        return;
     }
 
     p->last_valid = 1;
     p->last_sig = state_signature(p);
     p->last_save_ms = now_ms;
     p->loaded = 1;
-
-    return 0;
 }
 
 int bms_persist_boot(bms_persist_t *p, nvm_store_t *nvm, const nvm_dev_t *dev,
@@ -402,8 +405,7 @@ int bms_persist_boot(bms_persist_t *p, nvm_store_t *nvm, const nvm_dev_t *dev,
     if (nvm_store_mount(nvm, dev) != 0)
         return -1;
 
-    if (persist_mount(p, nvm, dtcs, soc, soh, def, now_ms) != 0)
-        return -1;
+    persist_mount(p, nvm, dtcs, soc, soh, def, now_ms);
 
     /*
      * 恢复完成，本次上电才算一个新的操作循环。

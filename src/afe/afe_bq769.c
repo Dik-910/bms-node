@@ -493,16 +493,16 @@ static int bq_read(void *ctx, bms_afe_sample_t *out)
         if (rc != BMS_AFE_OK)
             return rc;
 
-        for (uint8_t i = 0; i < n; i++)
+        for (uint8_t c = 0; c < n; c++)
         {
             int16_t t;
 
-            adc = adc14(buf[i * 2], buf[i * 2 + 1]);
+            adc = adc14(buf[c * 2], buf[c * 2 + 1]);
             t = ntc_mv_to_dc((int32_t)d->gain_uv * (int32_t)adc / 1000);
 
-            if (i == 0 || t > tmax)
+            if (c == 0 || t > tmax)
                 tmax = t;
-            if (i == 0 || t < tmin)
+            if (c == 0 || t < tmin)
                 tmin = t;
         }
 

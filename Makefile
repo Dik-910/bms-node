@@ -23,7 +23,7 @@ INC     := -I. -Isrc/bms -Isrc/afe -Isrc/can -Isrc/can/generated \
 # 带值的 -D 会触发 "redefined" 警告，在 -Werror 下直接失败。
 DEFS    := -D_GNU_SOURCE=
 
-.PHONY: all test clean sanitize
+.PHONY: all test clean sanitize lint
 
 all: node test
 
@@ -72,6 +72,24 @@ test/bms_balance_test: test/bms_balance_test.c src/bms/bms_balance.c
 sanitize:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="-std=c99 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -g" test
+
+# ---- 静态分析 ----
+#
+# 只保留能指向真实缺陷的类别。const 指针、变量作用域这类建议对嵌入式代码
+# 噪音太大，统一抑制；越界、未初始化、恒假条件、结构体阴影这类保留。
+#
+# 必须把 CPPFLAGS / DEFS 一起传进去：功能开关是宏，遗漏宏会让 cppcheck
+# 同时看到 #ifdef 的两个分支，报出一批「条件恒真 / 恒假」。
+CPPCHECK ?= cppcheck
+LINT_FLAGS := --enable=warning,performance,portability,style --std=c99 \
+              --inline-suppr --error-exitcode=1 -q \
+              --suppress=missingIncludeSystem --suppress=unusedFunction \
+              --suppress=constParameterPointer --suppress=constVariablePointer \
+              --suppress=constParameterCallback --suppress=constVariable \
+              --suppress=variableScope
+
+lint:
+	$(CPPCHECK) $(LINT_FLAGS) $(CPPFLAGS) $(DEFS) $(INC) src/ test/
 
 clean:
 	$(RM) $(BMS_TESTS) node

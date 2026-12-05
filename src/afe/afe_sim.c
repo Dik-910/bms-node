@@ -86,11 +86,9 @@ static void sim_refresh(afe_sim_t *s)
 {
     int32_t pack_mv = 0;
     int32_t adc;
+    /* 增益由 ADCGAIN1/2 的 5 个位编码，范围 365..396，不可能为 0 */
     int32_t gain = sim_gain_uv(s);
     int32_t offset = sim_offset_mv(s);
-
-    if (gain == 0)
-        gain = 1;
 
     for (int i = 0; i < (int)s->cells; i++)
     {
