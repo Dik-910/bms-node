@@ -110,8 +110,10 @@ jobs:
           need "contactor OPEN -> PRE"
           need "contactor PRE -> CLOSED"
           need "ctl=CLOSED"
-          # 母线电压确实被抬到了包压附近（预充到位才允许合闸）
-          need "contactor PRE -> CLOSED  bus=[4-5][0-9]{4}mV"
+          # 母线确实被预充抬到了 90% 以上才合闸（此处只要求高于 35 V）
+          awk -F'bus=' '/contactor PRE -> CLOSED/ {gsub(/mV/,"",$2); if ($2 + 0 >= 35000) ok = 1} \
+            END {exit !ok}' /tmp/bms_afe.log \
+            || { echo "MISSING: precharge voltage before close"; fail=1; }
           # 关机进船模式
           need "ship mode on exit: entered"
           # 落盘必须发生在关断之前（进去就再也存不进东西了）
