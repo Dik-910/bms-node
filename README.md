@@ -700,14 +700,19 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 
 ```
 [bms] source: BQ769x0 register model, 13 cells
-[bms] t=   11ms  fet chg=1 dsg=1
-[bms] t= 2124ms  42938mV      0mA  25.3C  tmin= 24.7C dt=0.6C  soc=520  prot=0  bal=0x0008 chg=1
-[bms] t=11008ms  fet chg=0 dsg=0        ← 过压保护，两管都断
-[bms] t=23006ms  fet chg=1 dsg=1        ← 恢复后重新合闸
+[bms] t=   10ms  fet chg=0 dsg=0             ← 预充阶段，主回路尚未闭合
+[bms] t=  690ms  contactor PRE -> CLOSED  bus=38620mV
+[bms] t= 2132ms  42938mV  0mA  25.3C  tmin= 24.7C dt=0.6C  soc=520  prot=0  bal=0x0008 ctl=CLOSED
+[bms] t=11087ms  contactor CLOSED -> OPEN  bus=48000mV   ← 过压保护，主继断开
+[bms] t=23057ms  contactor OPEN -> PRE  bus=0mV          ← 恢复确认后重新预充
+[bms] t=23747ms  contactor PRE -> CLOSED  bus=38763mV
 ```
 
-继电器仅在 PROTECT 与 RECOVER 期间断开；恢复确认期间保持断开，避免故障仍存在时合闸。
-FET 跟随同一个状态，低温禁充只关充电管。
+母线在合闸前被预充抬到包压的 90%（38.6 V / 42.9 V），压差只剩 4 V 左右，
+涌流由预充电阻承担。保护动作时主继立即断开；恢复确认期间保持断开，
+避免故障仍存在时合闸，确认完成后重新走一遍预充再过流。
+
+FET 由接触器状态驱动，低温禁充只关充电管。
 
 ## 目录
 

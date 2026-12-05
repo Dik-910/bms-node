@@ -1419,6 +1419,9 @@ int main(int argc, char **argv)
     bms_balance_init(&g_bal, 0);
     bms_contactor_init(&g_contact, 0);
 
+    /* 先把「初始状态」记下来，否则第一条变化日志会打成「? -> OPEN」 */
+    g_last_ctl = (int)g_contact.state;
+
     /*
      * 故障注入。weld 让母线恒等于包压、辅助触点恒闭合；
      * noclose 让预充抬不起母线、辅助触点始终断开。两者都用于验证检测路径，
