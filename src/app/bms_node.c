@@ -96,6 +96,8 @@ typedef struct
     uint32_t corrections;
     int16_t  temp_min_dc;
     int16_t  dt_dc;
+    int32_t  chg_limit_ma;
+    int32_t  dsg_limit_ma;
     uint8_t  chg_allowed;
     uint8_t  chg_inhibit;
     uint8_t  n_cells;
@@ -440,6 +442,37 @@ static int read_temp_delta(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x0110 / 0x0111：允许充电 / 放电电流，int32 大端，mA */
+static int read_chg_limit(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    int32_t v;
+
+    snap_get(&s);
+    v = s.chg_limit_ma;
+
+    for (int i = 0; i < 4; i++)
+        out[i] = (uint8_t)((v >> (24 - 8 * i)) & 0xFF);
+
+    *len = 4;
+    return 0;
+}
+
+static int read_dsg_limit(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    int32_t v;
+
+    snap_get(&s);
+    v = s.dsg_limit_ma;
+
+    for (int i = 0; i < 4; i++)
+        out[i] = (uint8_t)((v >> (24 - 8 * i)) & 0xFF);
+
+    *len = 4;
+    return 0;
+}
+
 /* 0x010C：均衡掩码，bit i = 第 i+1 节 */
 static int read_balance_mask(uint8_t *out, uint8_t *len)
 {
@@ -591,6 +624,8 @@ static const uds_did_entry_t g_dids[] =
     {0x010D, 0, 0, read_chg_allowed,  0, UDS_SESSION_DEFAULT, 0},
     {0x010E, 0, 0, read_temp_min,     0, UDS_SESSION_DEFAULT, 0},
     {0x010F, 0, 0, read_temp_delta,   0, UDS_SESSION_DEFAULT, 0},
+    {0x0110, 0, 0, read_chg_limit,    0, UDS_SESSION_DEFAULT, 0},
+    {0x0111, 0, 0, read_dsg_limit,    0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
@@ -675,6 +710,7 @@ static void snap_publish(void)
     g_snap.temp_min_dc    = g_raw.temp_min_dc;
     g_snap.dt_dc          = bms_prot_dt_dc(&g_prot);
     g_snap.chg_allowed    = (uint8_t)bms_prot_charge_allowed(&g_prot);
+    bms_prot_current_limits(&g_prot, &g_snap.chg_limit_ma, &g_snap.dsg_limit_ma);
     g_snap.chg_inhibit    = (uint8_t)bms_prot_chg_inhibited(&g_prot);
     g_snap.n_cells        = g_cells;
 
@@ -1009,14 +1045,15 @@ void bms_app_maint(void)
 
     if (now - g_last_log >= 1000)
     {
-        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  tmin=%3d.%dC dt=%d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X chg=%u\n",
+        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  tmin=%3d.%dC dt=%d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X chg=%u lim=%d/%dA\n",
                (unsigned long long)(now - g_t0),
                st.pack_mv, st.current_ma,
                st.temp_dc / 10, (st.temp_dc < 0 ? -st.temp_dc : st.temp_dc) % 10,
                st.temp_min_dc / 10, (st.temp_min_dc < 0 ? -st.temp_min_dc : st.temp_min_dc) % 10,
                st.dt_dc / 10, (st.dt_dc < 0 ? -st.dt_dc : st.dt_dc) % 10,
                st.soc, st.prot_state, st.prot_faults,
-               (unsigned)st.corrections, (unsigned)st.bal_mask, st.chg_allowed);
+               (unsigned)st.corrections, (unsigned)st.bal_mask, st.chg_allowed,
+               (int)(st.chg_limit_ma / 1000), (int)(st.dsg_limit_ma / 1000));
         fflush(stdout);
         g_last_log = now;
     }

@@ -85,6 +85,19 @@ typedef struct
     /* 单体间温差告警门槛：多路温感才有意义，单点不判 */
     int16_t  dt_warn_dc;
 
+    /*
+     * 额定连续电流。保护阈值（oc_prot/dsg_prot）是跳闸点，
+     * 不是可持续输出的能力，两者不能混用。
+     */
+    int32_t  chg_limit_ma;
+    int32_t  dsg_limit_ma;
+
+    /* 低温降额区间：chg_min_dc 处为 0，chg_full_dc 处恢复满额 */
+    int16_t  chg_full_dc;
+
+    /* 放电低温降额起点：该温度以下开始降额，到 chg_min_dc 恢复满额 */
+    int16_t  dsg_min_dc;
+
     /* 恢复确认时间 */
     uint32_t recover_delay_ms;
 } bms_prot_cfg_t;
@@ -104,6 +117,10 @@ typedef struct
      */
     uint8_t  chg_inhibit;
     int16_t  dt_dc;         /* 最近一次温差，供上报 */
+
+    /* 降额后的允许电流，随每次采样更新 */
+    int32_t  chg_limit_now;
+    int32_t  dsg_limit_now;
 } bms_prot_t;
 
 /* 默认参数：13 串 LFP、100Ah */
@@ -129,6 +146,12 @@ int bms_prot_chg_inhibited(const bms_prot_t *p);
 
 /* 最近一次单体间温差，0.1℃；单路温感时为 0 */
 int16_t bms_prot_dt_dc(const bms_prot_t *p);
+
+/*
+ * 当前允许的充放电电流（mA，均为正值）。
+ * 由温度降额、低温禁充与保护状态共同决定；保护断开时为 0。
+ */
+void bms_prot_current_limits(const bms_prot_t *p, int32_t *chg_ma, int32_t *dsg_ma);
 
 /* 只有 PROTECT 与 RECOVER 期间断开主回路 */
 bms_relay_t bms_prot_relay(const bms_prot_t *p);

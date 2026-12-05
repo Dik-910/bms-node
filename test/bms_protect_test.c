@@ -546,6 +546,70 @@ static void test_temperature_delta(void)
           bms_prot_dt_dc(&p), 0);
 }
 
+
+/*
+ * 允许电流：温度降额 + 禁充 + 保护状态。
+ * 额定 50 A / 100 A；充电 0℃→10℃ 线性升到满额，45℃→55℃ 降到 0。
+ */
+static void test_current_limits(void)
+{
+    bms_prot_t p;
+    bms_sample_t s;
+    int32_t chg, dsg;
+
+    printf("\nCurrent limits\n");
+
+    bms_prot_init(&p, 0);
+
+    /* 25℃：满额 */
+    s = mk(42000, 0, 250);
+    step(&p, s, 1, 100);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 50000, "25 C charge is full", chg, 50000);
+    check(dsg == 100000, "25 C discharge is full", dsg, 100000);
+
+    /* 5℃：充电降到一半，放电不受影响 */
+    s = mk(42000, 0, 50);
+    step(&p, s, 1, 100);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 25000, "5 C charge is halved", chg, 25000);
+    check(dsg == 100000, "5 C discharge is full", dsg, 100000);
+
+    /* −5℃：禁充，放电仍有 82.5% */
+    s = mk(42000, 0, -50);
+    step(&p, s, 1, 100);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 0, "-5 C charge is blocked", chg, 0);
+    check(dsg == 82500, "-5 C discharge is derated", dsg, 82500);
+
+    /* 50℃：高温侧降到一半 */
+    bms_prot_init(&p, 0);
+    s = mk(42000, 0, 500);
+    step(&p, s, 1, 100);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 25000, "50 C charge is halved", chg, 25000);
+    check(dsg == 50000, "50 C discharge is halved", dsg, 50000);
+
+    /* 52℃：降到 30%，且告警状态不影响限额 */
+    s = mk(42000, 0, 520);
+    step(&p, s, 1, 100);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 15000, "52 C charge is 30 percent", chg, 15000);
+    check(dsg == 30000, "52 C discharge is 30 percent", dsg, 30000);
+
+    /* 保护断开：两者都为 0，而不是按温度算 */
+    bms_prot_init(&p, 0);
+    s = mk(48000, 0, 250);        /* 过压保护 */
+    step(&p, s, 1, 100);
+    check(p.state == BMS_PROT_PROTECT, "over-voltage trips", p.state, BMS_PROT_PROTECT);
+    bms_prot_current_limits(&p, &chg, &dsg);
+    check(chg == 0 && dsg == 0, "protection zeroes both", chg + dsg, 0);
+
+    /* 空指针：返回 0 而不是崩 */
+    bms_prot_current_limits(0, &chg, &dsg);
+    check(chg == 0 && dsg == 0, "null state zeroes both", chg + dsg, 0);
+}
+
 int main(void)
 {
     printf("=== bms_protect_test ===\n");
@@ -564,6 +628,7 @@ int main(void)
     test_cell_corrupt_count_ignored();
     test_charge_inhibit();
     test_temperature_delta();
+    test_current_limits();
 
     printf("\nResult: %d checks, %d failed\n", g_total, g_fail);
     return g_fail == 0 ? 0 : 1;

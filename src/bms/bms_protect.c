@@ -59,6 +59,25 @@ static void eval_cur(int32_t raw, int32_t filt, int32_t thresh, int32_t hyst,
     }
 }
 
+
+/*
+ * 线性降额，返回千分比。t 在 [lo, hi] 之间按 lo_p → hi_p 插值，
+ * 区间外钳位。hi 可以小于 lo，用于「温度越高、限额越低」的方向。
+ */
+static int32_t scale_permille(int32_t t, int32_t lo, int32_t hi,
+                              int32_t lo_p, int32_t hi_p)
+{
+    if (hi == lo)
+        return lo_p;
+
+    if (t <= lo)
+        return lo_p;
+    if (t >= hi)
+        return hi_p;
+
+    return lo_p + (hi_p - lo_p) * (t - lo) / (hi - lo);
+}
+
 void bms_prot_default_cfg(bms_prot_cfg_t *cfg)
 {
     if (cfg == 0)
@@ -92,6 +111,15 @@ void bms_prot_default_cfg(bms_prot_cfg_t *cfg)
     cfg->chg_min_dc = 0;
     cfg->dt_warn_dc = 100;     /* 单体间 10℃ */
 
+    /*
+     * 额定连续电流与降额区间。50 A / 100 A 是 100 Ah 包常见的 0.5C / 1C；
+     * 跳闸点在 oc_prot / od_prot，比这里高一档 —— 先降额、再跳闸。
+     */
+    cfg->chg_limit_ma = 50000;
+    cfg->dsg_limit_ma = 100000;
+    cfg->chg_full_dc  = 100;    /* 10℃ 恢复满额充电 */
+    cfg->dsg_min_dc   = -200;   /* −20℃ 降到 30% 放电 */
+
     cfg->recover_delay_ms = 10000u;  /* 10 秒 */
 }
 
@@ -108,6 +136,8 @@ void bms_prot_init(bms_prot_t *p, const bms_prot_cfg_t *cfg)
         bms_prot_default_cfg(&p->cfg);
 
     p->state = BMS_PROT_NORMAL;
+    p->chg_limit_now = p->cfg.chg_limit_ma;
+    p->dsg_limit_now = p->cfg.dsg_limit_ma;
 }
 
 
@@ -393,6 +423,48 @@ bms_prot_state_t bms_prot_step(bms_prot_t *p, const bms_sample_t *raw,
         break;
     }
 
+    /*
+     * ---- 允许电流 ----
+     *
+     * 两级：先按温度降额，再被保护状态与禁充覆盖。
+     * 跳闸点（oc_prot / od_prot）比额定值高一档，顺序是「先降额、再跳闸」。
+     */
+    {
+        int32_t tmin = (raw->temps >= 2) ? raw->temp_min_dc : raw->temp_dc;
+        int32_t tmax = raw->temp_dc;
+        int32_t cf, df;
+
+        /* 充电：低温侧从 0 线性升到满额；高温侧从满额降到 0 */
+        cf = scale_permille(tmin, p->cfg.chg_min_dc, p->cfg.chg_full_dc, 0, 1000);
+        {
+            int32_t hi = scale_permille(tmax, p->cfg.ot_warn_dc, p->cfg.ot_prot_dc,
+                                        1000, 0);
+            if (hi < cf)
+                cf = hi;
+        }
+
+        /* 放电：低温侧从 30% 升到满额；高温侧同充电 */
+        df = scale_permille(tmin, p->cfg.dsg_min_dc, p->cfg.chg_min_dc, 300, 1000);
+        {
+            int32_t hi = scale_permille(tmax, p->cfg.ot_warn_dc, p->cfg.ot_prot_dc,
+                                        1000, 0);
+            if (hi < df)
+                df = hi;
+        }
+
+        p->chg_limit_now = (int32_t)(((int64_t)p->cfg.chg_limit_ma * cf) / 1000);
+        p->dsg_limit_now = (int32_t)(((int64_t)p->cfg.dsg_limit_ma * df) / 1000);
+
+        if (p->chg_inhibit)
+            p->chg_limit_now = 0;
+
+        if (p->state == BMS_PROT_PROTECT || p->state == BMS_PROT_RECOVER)
+        {
+            p->chg_limit_now = 0;
+            p->dsg_limit_now = 0;
+        }
+    }
+
     return p->state;
 }
 
@@ -453,4 +525,21 @@ int bms_prot_chg_inhibited(const bms_prot_t *p)
 int16_t bms_prot_dt_dc(const bms_prot_t *p)
 {
     return (p != 0) ? p->dt_dc : 0;
+}
+
+void bms_prot_current_limits(const bms_prot_t *p, int32_t *chg_ma, int32_t *dsg_ma)
+{
+    if (p == 0)
+    {
+        if (chg_ma != 0)
+            *chg_ma = 0;
+        if (dsg_ma != 0)
+            *dsg_ma = 0;
+        return;
+    }
+
+    if (chg_ma != 0)
+        *chg_ma = p->chg_limit_now;
+    if (dsg_ma != 0)
+        *dsg_ma = p->dsg_limit_now;
 }
