@@ -27,6 +27,7 @@
 #include "bms_afe.h"
 #include "bms_app.h"
 #include "bms_balance.h"
+#include "bms_contactor.h"
 #include "bms_dtc.h"
 #include "bms_filter.h"
 #include "bms_persist.h"
@@ -100,6 +101,9 @@ typedef struct
     int32_t  dsg_limit_ma;
     uint8_t  chg_allowed;
     uint8_t  chg_inhibit;
+    uint8_t  ctl_state;
+    uint16_t ctl_faults;
+    uint32_t bus_mv;
     uint8_t  n_cells;
     uint16_t cells[BMS_AFE_MAX_CELLS];
 } app_state_t;
@@ -123,6 +127,25 @@ typedef struct
 static source_t g_src;
 
 static bms_balance_t g_bal;
+
+/*
+ * 主接触器。保护层只说「该不该闭合」，这一层负责「怎么安全地闭合」：
+ * 先预充把母线抬到接近包压，再合主继，并监视粘连。
+ */
+static bms_contactor_t g_contact;
+static int             g_last_ctl = -1;
+
+/*
+ * 母线电压与辅助触点。板子到之前用模型：
+ *   主继闭合 → 母线等于包压；预充 → 一阶上升；断开 → 按泄放速度回落。
+ * 故障注入用 --contactor-fault，见下面的 bus_model_step。
+ */
+#define BUS_FAULT_NONE    0
+#define BUS_FAULT_WELD    1
+#define BUS_FAULT_NOCLOSE 2
+
+static uint32_t g_bus_mv;
+static int      g_bus_fault = BUS_FAULT_NONE;
 
 /* FET 输出。只在目标状态变化时写 I2C；失败后按 1 秒重试，避免刷总线 */
 static uint8_t  g_fet_valid;
@@ -442,6 +465,50 @@ static int read_temp_delta(uint8_t *out, uint8_t *len)
     return 0;
 }
 
+/* 0x0113：接触器状态（0 断开 / 1 预充 / 2 闭合 / 3 故障） */
+static int read_contactor_state(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+
+    snap_get(&s);
+
+    out[0] = s.ctl_state;
+    *len = 1;
+    return 0;
+}
+
+/* 0x0114：接触器故障位（bit14 粘连 / bit15 合闸失败） */
+static int read_contactor_faults(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    uint16_t v;
+
+    snap_get(&s);
+    v = s.ctl_faults;
+
+    out[0] = (uint8_t)(v >> 8);
+    out[1] = (uint8_t)(v & 0xFF);
+    *len = 2;
+    return 0;
+}
+
+/* 0x0115：母线电压，mV */
+static int read_bus_mv(uint8_t *out, uint8_t *len)
+{
+    app_state_t s;
+    uint32_t v;
+
+    snap_get(&s);
+    v = s.bus_mv;
+
+    out[0] = (uint8_t)((v >> 24) & 0xFF);
+    out[1] = (uint8_t)((v >> 16) & 0xFF);
+    out[2] = (uint8_t)((v >> 8) & 0xFF);
+    out[3] = (uint8_t)(v & 0xFF);
+    *len = 4;
+    return 0;
+}
+
 /* 0x0112：当前使用的容量，mAh */
 static int read_q_used(uint8_t *out, uint8_t *len)
 {
@@ -640,6 +707,9 @@ static const uds_did_entry_t g_dids[] =
     {0x0110, 0, 0, read_chg_limit,    0, UDS_SESSION_DEFAULT, 0},
     {0x0111, 0, 0, read_dsg_limit,    0, UDS_SESSION_DEFAULT, 0},
     {0x0112, 0, 0, read_q_used,       0, UDS_SESSION_DEFAULT, 0},
+    {0x0113, 0, 0, read_contactor_state, 0, UDS_SESSION_DEFAULT, 0},
+    {0x0114, 0, 0, read_contactor_faults, 0, UDS_SESSION_DEFAULT, 0},
+    {0x0115, 0, 0, read_bus_mv,       0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
@@ -726,6 +796,9 @@ static void snap_publish(void)
     g_snap.chg_allowed    = (uint8_t)bms_prot_charge_allowed(&g_prot);
     bms_prot_current_limits(&g_prot, &g_snap.chg_limit_ma, &g_snap.dsg_limit_ma);
     g_snap.chg_inhibit    = (uint8_t)bms_prot_chg_inhibited(&g_prot);
+    g_snap.ctl_state      = (uint8_t)g_contact.state;
+    g_snap.ctl_faults     = bms_contactor_faults(&g_contact);
+    g_snap.bus_mv         = g_bus_mv;
     g_snap.n_cells        = g_cells;
 
     for (int i = 0; i < (int)g_cells && i < BMS_AFE_MAX_CELLS; i++)
@@ -894,6 +967,54 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
  * 采样：100 Hz。这是整个节点的时基 —— 保护判断、SOC 积分、故障上报
  * 都挂在它上面，谁也不能让它漏拍。
  */
+
+/* ---------- 母线电压模型 ---------- */
+
+/*
+ * 板子到之前，母线电压与辅助触点由这里产生。真实板上换成两路 ADC/GPIO，
+ * 其余逻辑不变。
+ *
+ * 一阶上升的时间常数取 300 ms：常见变流器母线电容在几十毫法级，配预充
+ * 电阻后涌流衰减的时间尺度就是这个量级。泄放按 50 mV/ms，约 1 s 把 52 V
+ * 放到预充门槛以下 —— 与板上泄放电阻的实际值无关，只影响演示的观感。
+ */
+static uint32_t bus_model_step(uint32_t dt_ms)
+{
+    uint32_t pack = g_raw.pack_mv;
+
+    if (g_bus_fault == BUS_FAULT_WELD)
+    {
+        /* 触点粘死：主继命令断开，母线依然等于包压 */
+        g_bus_mv = pack;
+        return g_bus_mv;
+    }
+
+    if (g_contact.main_on)
+    {
+        g_bus_mv = pack;
+        return g_bus_mv;
+    }
+
+    if (g_contact.pre_on && g_bus_fault != BUS_FAULT_NOCLOSE)
+    {
+        int32_t gap = (int32_t)pack - (int32_t)g_bus_mv;
+
+        if (gap > 0)
+            g_bus_mv += (uint32_t)(gap * (int32_t)dt_ms / 300);
+
+        return g_bus_mv;
+    }
+
+    /* 断开：泄放。合不上的故障下预充也不起作用，母线停在原地 */
+    {
+        uint32_t drop = 50u * dt_ms;
+
+        g_bus_mv = (g_bus_mv > drop) ? (g_bus_mv - drop) : 0u;
+    }
+
+    return g_bus_mv;
+}
+
 void bms_app_sample(void)
 {
     uint64_t now = now_ms();
@@ -947,7 +1068,38 @@ void bms_app_sample(void)
     }
 
     bms_prot_step(&g_prot, &g_raw, &g_filt, dt);
-    bms_dtc_sync(&g_dtcs, g_prot.faults, (uint32_t)now);
+
+    /*
+     * 主接触器时序。
+     *
+     * 请求来自保护层：保护断开期间不允许重新合闸，恢复后也要重新走预充 ——
+     * 保护动作往往伴随主回路断开，母线是否还带电是未知的，直接合闸有涌流风险。
+     */
+    {
+        int      aux;
+        uint32_t bus = bus_model_step(dt);
+
+        /*
+         * 辅助触点。模型里它机械联动主触点：
+         * 粘连故障时恒闭合，合不上的故障时恒断开。
+         * 板子上没有这条信号时传 -1，时序层会自动改用母线判据。
+         */
+        if (g_bus_fault == BUS_FAULT_WELD)
+            aux = 1;
+        else if (g_bus_fault == BUS_FAULT_NOCLOSE)
+            aux = 0;
+        else
+            aux = g_contact.main_on;
+
+        bms_contactor_step(&g_contact,
+                           bms_prot_relay(&g_prot) == BMS_RELAY_CLOSED,
+                           g_raw.pack_mv, bus, aux, dt);
+    }
+
+    /* 保护位与接触器位拼在一起上报：两者都是「需要事后追溯」的故障 */
+    bms_dtc_sync(&g_dtcs,
+                 (uint16_t)(g_prot.faults | bms_contactor_faults(&g_contact)),
+                 (uint32_t)now);
 
     /*
      * FET 输出。
@@ -960,9 +1112,12 @@ void bms_app_sample(void)
      */
     if (g_src.afe_mode)
     {
-        int closed = (bms_prot_relay(&g_prot) == BMS_RELAY_CLOSED);
-        uint8_t chg = (uint8_t)(closed && bms_prot_charge_allowed(&g_prot));
-        uint8_t dsg = (uint8_t)closed;
+        /*
+         * 主回路通断以接触器为准，不再直接看保护状态：
+         * 保护恢复后接触器还要走一遍预充，这段窗口里管子必须保持断开。
+         */
+        uint8_t chg = (uint8_t)(g_contact.main_on && bms_prot_charge_allowed(&g_prot));
+        uint8_t dsg = (uint8_t)g_contact.main_on;
 
         if ((!g_fet_valid || chg != g_fet_chg || dsg != g_fet_dsg) &&
             (!g_fet_valid || now - g_fet_retry_ms >= 1000u))
@@ -997,6 +1152,16 @@ void bms_app_sample(void)
                bms_prot_relay(&g_prot) == BMS_RELAY_OPEN ? "OPEN" : "CLOSED");
         fflush(stdout);
         g_last_state = g_prot.state;
+    }
+
+    if (g_last_ctl != (int)g_contact.state)
+    {
+        printf("[bms] t=%5llums  contactor %s -> %s  bus=%umV\n",
+               (unsigned long long)(now - g_t0),
+               bms_contactor_state_name((bms_contactor_state_t)g_last_ctl),
+               bms_contactor_state_name(g_contact.state), (unsigned)g_bus_mv);
+        fflush(stdout);
+        g_last_ctl = (int)g_contact.state;
     }
 
     g_last_sample = now;
@@ -1080,7 +1245,7 @@ void bms_app_maint(void)
 
     if (now - g_last_log >= 1000)
     {
-        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  tmin=%3d.%dC dt=%d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X chg=%u lim=%d/%dA\n",
+        printf("[bms] t=%5llums  %5umV %6dmA %3d.%dC  tmin=%3d.%dC dt=%d.%dC  soc=%3d  prot=%d faults=0x%04X corr=%u bal=0x%04X chg=%u lim=%d/%dA ctl=%s\n",
                (unsigned long long)(now - g_t0),
                st.pack_mv, st.current_ma,
                st.temp_dc / 10, (st.temp_dc < 0 ? -st.temp_dc : st.temp_dc) % 10,
@@ -1088,7 +1253,8 @@ void bms_app_maint(void)
                st.dt_dc / 10, (st.dt_dc < 0 ? -st.dt_dc : st.dt_dc) % 10,
                st.soc, st.prot_state, st.prot_faults,
                (unsigned)st.corrections, (unsigned)st.bal_mask, st.chg_allowed,
-               (int)(st.chg_limit_ma / 1000), (int)(st.dsg_limit_ma / 1000));
+               (int)(st.chg_limit_ma / 1000), (int)(st.dsg_limit_ma / 1000),
+               bms_contactor_state_name((bms_contactor_state_t)st.ctl_state));
         fflush(stdout);
         g_last_log = now;
     }
@@ -1161,6 +1327,7 @@ int main(int argc, char **argv)
     int reset_nvm = 0;
     int afe_mode = 0;
     int ship_on_exit = 0;
+    const char *contactor_fault = 0;
     int use_rtos = 1;
 
     for (int i = 1; i < argc; i++)
@@ -1177,6 +1344,8 @@ int main(int argc, char **argv)
             afe_mode = (strcmp(argv[++i], "afe") == 0);
         else if (strcmp(argv[i], "--ship-on-exit") == 0)
             ship_on_exit = 1;
+        else if (strcmp(argv[i], "--contactor-fault") == 0 && i + 1 < argc)
+            contactor_fault = argv[++i];
         else if (strcmp(argv[i], "--sched") == 0 && i + 1 < argc)
             use_rtos = (strcmp(argv[++i], "loop") != 0);
     }
@@ -1248,6 +1417,23 @@ int main(int argc, char **argv)
     bms_soc_init(&g_soc, &scfg, BMS_DEFAULT_Q_MAH, BMS_DEFAULT_CELLS, 800);
     bms_soh_init(&g_soh, BMS_DEFAULT_Q_MAH);
     bms_balance_init(&g_bal, 0);
+    bms_contactor_init(&g_contact, 0);
+
+    /*
+     * 故障注入。weld 让母线恒等于包压、辅助触点恒闭合；
+     * noclose 让预充抬不起母线、辅助触点始终断开。两者都用于验证检测路径，
+     * 正常运行时不要带这个参数。
+     */
+    if (contactor_fault != 0 && strcmp(contactor_fault, "weld") == 0)
+    {
+        g_bus_fault = BUS_FAULT_WELD;
+        printf("[bms] contactor fault injected: weld\n");
+    }
+    else if (contactor_fault != 0 && strcmp(contactor_fault, "noclose") == 0)
+    {
+        g_bus_fault = BUS_FAULT_NOCLOSE;
+        printf("[bms] contactor fault injected: noclose\n");
+    }
 
     /* ---- 采样源 ---- */
     if (source_init(&g_src, afe_mode) != 0)

@@ -106,6 +106,12 @@ jobs:
           need "chg=1"
           # 25℃ 无降额：50 A / 100 A
           need "lim=50/100"
+          # 接触器：先预充再合闸，正常运行时处于 CLOSED
+          need "contactor OPEN -> PRE"
+          need "contactor PRE -> CLOSED"
+          need "ctl=CLOSED"
+          # 母线电压确实被抬到了包压附近（预充到位才允许合闸）
+          need "contactor PRE -> CLOSED  bus=[4-5][0-9]{4}mV"
           # 关机进船模式
           need "ship mode on exit: entered"
           # 落盘必须发生在关断之前（进去就再也存不进东西了）
@@ -118,6 +124,46 @@ jobs:
             exit 1
           fi
           echo "afe source verified"
+
+      # 接触器故障注入：粘连与合不上，必须各自走进 FAULT 并闩锁
+      - name: Contactor fault detection
+        run: |
+          fail=0
+          need() {
+            grep -qE "$2" "$1" || { echo "MISSING in $1: $2"; fail=1; }
+          }
+
+          ./node --if vcan0 --seconds 8 --source afe --contactor-fault weld \
+            > /tmp/bms_weld.log 2>&1 || true
+          grep -E "contactor|ctl=" /tmp/bms_weld.log | head -4
+
+          # 上电时母线已经是包压、辅助触点报闭合：必须判粘连，且一次都不合闸
+          need /tmp/bms_weld.log "contactor fault injected: weld"
+          need /tmp/bms_weld.log "contactor OPEN -> FAULT"
+          need /tmp/bms_weld.log "ctl=FAULT"
+          if grep -q "contactor PRE -> CLOSED" /tmp/bms_weld.log; then
+            echo "FAIL: closed onto a welded contactor"
+            fail=1
+          fi
+
+          ./node --if vcan0 --seconds 10 --source afe --contactor-fault noclose \
+            > /tmp/bms_noclose.log 2>&1 || true
+          grep -E "contactor|ctl=" /tmp/bms_noclose.log | head -4
+
+          # 预充抬不起母线：3 s 后判合闸失败，主继保持断开
+          need /tmp/bms_noclose.log "contactor OPEN -> PRE"
+          need /tmp/bms_noclose.log "contactor PRE -> FAULT"
+          if grep -q "contactor PRE -> CLOSED" /tmp/bms_noclose.log; then
+            echo "FAIL: closed without precharge"
+            fail=1
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "---- weld log ----"; tail -8 /tmp/bms_weld.log
+            echo "---- noclose log ----"; tail -8 /tmp/bms_noclose.log
+            exit 1
+          fi
+          echo "contactor faults verified"
 
       # 两种调度跑同一套业务：状态迁移的序列与时刻必须一致
       - name: RTOS scheduler matches the superloop

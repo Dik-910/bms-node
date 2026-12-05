@@ -18,6 +18,7 @@
 
 #include "bms_dtc.h"
 #include "bms_protect.h"
+#include "bms_contactor.h"
 
 static int g_fail;
 static int g_total;
@@ -57,10 +58,11 @@ static void test_every_prot_bit_maps(void)
     {
         BMS_F_OV_PROT, BMS_F_UV_PROT, BMS_F_OC_PROT,
         BMS_F_OD_PROT, BMS_F_OT_PROT, BMS_F_UT_PROT,
+        BMS_CF_WELD, BMS_CF_CLOSE_FAIL,
     };
     const size_t n = sizeof(bits) / sizeof(bits[0]);
 
-    printf("每个保护位都能报出码\n");
+    printf("每个故障位都能报出码\n");
 
     for (size_t i = 0; i < n; i++)
     {
@@ -72,7 +74,7 @@ static void test_every_prot_bit_maps(void)
 
         check(dtc_count_by_mask(&st, DTC_STATUS_CONFIRMED) == 1,
               "单bit应确认一条", dtc_count_by_mask(&st, DTC_STATUS_CONFIRMED), 1);
-        check(st.count == 6, "六个码都应被测到", st.count, 6);
+        check(st.count == 8, "八个码都应被测到", st.count, 8);
     }
 }
 
@@ -82,7 +84,8 @@ static void test_no_orphan_codes(void)
 {
     static const uint32_t expect[] =
     {
-        0x00A001u, 0x00A002u, 0x00A003u, 0x00A004u, 0x00A005u, 0x00A006u,
+        0x00A001u, 0x00A002u, 0x00A003u, 0x00A004u,
+        0x00A005u, 0x00A006u, 0x00A007u, 0x00A008u,
     };
     const size_t n = sizeof(expect) / sizeof(expect[0]);
     const dtc_def_t *defs = 0;
@@ -90,13 +93,21 @@ static void test_no_orphan_codes(void)
 
     printf("码表内容与数量\n");
 
-    check(count == n, "码表条数应为 6", count, (long)n);
+    check(count == n, "码表条数应为 8", count, (long)n);
 
     for (size_t i = 0; i < n && i < count; i++)
         check(defs[i].code == expect[i], "码值顺序", (long)defs[i].code,
               (long)expect[i]);
 
     /* 每个已定义的码都能被某个故障位触发 */
+    static const uint16_t all_bits[] =
+    {
+        BMS_F_OV_PROT, BMS_F_UV_PROT, BMS_F_OC_PROT,
+        BMS_F_OD_PROT, BMS_F_OT_PROT, BMS_F_UT_PROT,
+        BMS_CF_WELD, BMS_CF_CLOSE_FAIL,
+    };
+    const size_t nb = sizeof(all_bits) / sizeof(all_bits[0]);
+
     for (uint16_t i = 0; i < count; i++)
     {
         dtc_store_t st;
@@ -105,14 +116,12 @@ static void test_no_orphan_codes(void)
 
         setup(&st, &cfg);
 
-        /* 六个位逐个单独触发，看这个码是否出现过 */
-        for (uint16_t b = 0; b < 6 && !hit; b++)
+        /* 位逐个单独触发，看这个码是否出现过 */
+        for (size_t b = 0; b < nb && !hit; b++)
         {
-            uint16_t bit = (uint16_t)(1u << (b + 8)); /* BMS_F_*_PROT 在 bit8..13 */
-
             memset(&st, 0, sizeof(st));
             dtc_init(&st, &cfg);
-            confirm_in_two_cycles(&st, bit);
+            confirm_in_two_cycles(&st, all_bits[b]);
 
             hit = (dtc_find(&st, defs[i].code) != 0);
         }

@@ -29,7 +29,7 @@ all: node test
 
 BMS_TESTS := test/bms_filter_test test/bms_soc_test test/bms_protect_test \
              test/bms_dtc_test test/afe_test test/bms_persist_test \
-             test/bms_soh_test test/bms_balance_test
+             test/bms_soh_test test/bms_balance_test test/bms_contactor_test
 
 # test 也依赖 node：协议栈编译不过时必须在这里就失败，
 # 否则单测只测 bms 几个模块，协议栈的编译错误会一路漏到 CI 的 make node。
@@ -65,6 +65,10 @@ test/bms_soh_test: test/bms_soh_test.c src/bms/bms_soh.c src/bms/bms_soc.c
 
 # 均衡策略是纯函数，不依赖 AFE
 test/bms_balance_test: test/bms_balance_test.c src/bms/bms_balance.c
+	$(CC) $(CFLAGS) $(INC) $^ -o $@
+
+# 继电器时序也是纯状态机，输入全部由调用方给
+test/bms_contactor_test: test/bms_contactor_test.c src/bms/bms_contactor.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
 
 # AddressSanitizer + UBSan 构建并运行单测。
@@ -103,6 +107,7 @@ node: src/app/bms_node.c src/app/bms_persist.c \
       src/app/bms_sched.c src/app/bms_freertos_hooks.c $(KERNEL) \
       src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_soh.c \
       src/bms/bms_protect.c src/bms/bms_dtc.c src/bms/bms_balance.c \
+      src/bms/bms_contactor.c \
       src/afe/afe_bq769.c src/afe/afe_sim.c \
       src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) $^ -o $@ -lpthread

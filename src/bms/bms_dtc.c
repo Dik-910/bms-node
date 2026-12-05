@@ -3,6 +3,7 @@
 #include <stddef.h>
 
 #include "bms_protect.h"
+#include "bms_contactor.h"
 
 /*
  * P0A0x 段（SAE J2012）是高压 / 动力电池相关的一组码。
@@ -19,6 +20,10 @@ static const dtc_def_t g_defs[] =
     {0x00A004u, "Discharge over-current"},
     {0x00A005u, "Battery over-temperature"},
     {0x00A006u, "Battery under-temperature"},
+
+    /* 主回路执行器件。这两条不来自电池本身，而是来自接触器的执行结果 */
+    {0x00A007u, "Main contactor welded"},
+    {0x00A008u, "Main contactor failed to close"},
 };
 
 typedef struct
@@ -39,6 +44,8 @@ static const dtc_map_t g_map[] =
     {BMS_F_OD_PROT, 0x00A004u},
     {BMS_F_OT_PROT, 0x00A005u},
     {BMS_F_UT_PROT, 0x00A006u},
+    {BMS_CF_WELD, 0x00A007u},
+    {BMS_CF_CLOSE_FAIL, 0x00A008u},
 };
 
 #define MAP_COUNT (sizeof(g_map) / sizeof(g_map[0]))
