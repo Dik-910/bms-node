@@ -1,6 +1,6 @@
 # bms-node
 
-> 本仓库是[工商业储能电池簇监控系统](https://github.com/Dik-910/battery-monitoring-system)的从控层。
+> 本仓库是[工商业储能电池簇监控系统](https://github.com/Dik-910/energy-storage-bms)的从控层。
 
 储能电池包的从控节点固件。承担三件事：
 
