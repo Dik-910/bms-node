@@ -763,8 +763,13 @@ static const uds_did_entry_t g_dids[] =
     {0x0113, 0, 0, read_contactor_state, 0, UDS_SESSION_DEFAULT, 0},
     {0x0114, 0, 0, read_contactor_faults, 0, UDS_SESSION_DEFAULT, 0},
     {0x0115, 0, 0, read_bus_mv,       0, UDS_SESSION_DEFAULT, 0},
-    {0x0301, 0, 0, read_reset_cause,  0, UDS_SESSION_DEFAULT, 0},
-    {0x0302, 0, 0, read_event_log,    0, UDS_SESSION_DEFAULT, 0},
+    /*
+     * 0x04xx 是 bms-node 专属段。
+     * 0x0301 / 0x0302 在 can-studio 的 DID 表里已属于 can-node
+     * （刷写摘要、故障存储概览），复用会让上位机按错误的格式解码。
+     */
+    {0x0401, 0, 0, read_reset_cause,  0, UDS_SESSION_DEFAULT, 0},
+    {0x0402, 0, 0, read_event_log,    0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
