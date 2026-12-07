@@ -1305,7 +1305,17 @@ static void app_run_loop(void)
         bms_app_comm();
         bms_app_maint();
 
-        usleep(2000);
+        /*
+         * 2 ms 节拍：有帧时立即醒，没帧时让出 CPU。
+         *
+         * 固定睡眠会把诊断响应压到轮询周期上——请求落在睡眠窗口内，
+         * 必须等满整轮才被处理。改等待可读后，唤醒由内核在帧到达时触发，
+         * 代价只是驱动层多一个 poll 调用。
+         */
+        if (g_io.can != 0)
+            (void)can_driver_wait(g_io.can, 2);
+        else
+            usleep(2000);
     }
 }
 
