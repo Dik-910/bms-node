@@ -28,4 +28,16 @@ int bms_app_time_up(void);
 void bms_app_request_stop(void);
 int  bms_app_stopping(void);
 
+/*
+ * 看门狗喂狗判定。返回 1 表示三个任务都按时报到，可以喂硬件看门狗；
+ * 返回 0 表示有任务超时，调用方应停止喂狗、等硬件复位。
+ *
+ * 单独抽出来是因为两种调度的检查点位置不同：单循环放在主循环末尾，
+ * RTOS 放在一个独立的 5 ms 任务里 —— 不能放进通信任务，
+ * 通信任务自己卡住时检查也跟着停，等于没查。
+ *
+ * 硬件喂狗动作不在这里：PC 上没有 IWDG，真实的 KR 写入属于平台层。
+ */
+int bms_app_watchdog_feed(void);
+
 #endif /* BMS_APP_H */

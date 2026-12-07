@@ -76,6 +76,30 @@ static void task_maint(void *arg)
     }
 }
 
+/*
+ * 看门狗判定任务。
+ *
+ * 周期 5 ms 必须小于最小的任务超时（通信 6 ms），否则任务真的超时了也发现不了。
+ * 独立成任务，不塞进通信任务：通信任务自己卡住时，检查点跟着停，
+ * 这个循环依赖会让看门狗永远不响。
+ *
+ * 优先级取 5，比采样高：喂狗不能被饿死，否则会把「饿死」误判成「卡死」。
+ * 它只做几次整数比较，几十微秒就让出，不影响 10 ms 的采样节拍。
+ */
+static void task_watchdog(void *arg)
+{
+    TickType_t last = xTaskGetTickCount();
+
+    (void)arg;
+
+    for (;;)
+    {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(5));
+
+        (void)bms_app_watchdog_feed();
+    }
+}
+
 int bms_sched_run(void)
 {
     if (xTaskCreate(task_sample, "sample", 1024, 0, 4, 0) != pdPASS)
@@ -85,6 +109,9 @@ int bms_sched_run(void)
         return -1;
 
     if (xTaskCreate(task_maint, "maint", 1024, 0, 2, 0) != pdPASS)
+        return -1;
+
+    if (xTaskCreate(task_watchdog, "wdog", 512, 0, 5, 0) != pdPASS)
         return -1;
 
     /* 正常情况不会返回：任务里调 vTaskEndScheduler 之后才回到这里 */

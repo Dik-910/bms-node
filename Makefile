@@ -29,7 +29,8 @@ all: node test
 
 BMS_TESTS := test/bms_filter_test test/bms_soc_test test/bms_protect_test \
              test/bms_dtc_test test/afe_test test/bms_persist_test \
-             test/bms_soh_test test/bms_balance_test test/bms_contactor_test
+             test/bms_soh_test test/bms_balance_test test/bms_contactor_test \
+             test/bms_reliability_test
 
 # test 也依赖 node：协议栈编译不过时必须在这里就失败，
 # 否则单测只测 bms 几个模块，协议栈的编译错误会一路漏到 CI 的 make node。
@@ -71,6 +72,12 @@ test/bms_balance_test: test/bms_balance_test.c src/bms/bms_balance.c
 test/bms_contactor_test: test/bms_contactor_test.c src/bms/bms_contactor.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
 
+# 可靠性三件套都是纯逻辑：复位原因靠环境变量模拟，看门狗靠喂时间戳，
+# 事件日志是环形缓冲，都不依赖硬件
+test/bms_reliability_test: test/bms_reliability_test.c \
+                           src/app/bms_reset.c src/app/bms_watchdog.c src/app/bms_event.c
+	$(CC) $(CFLAGS) $(INC) $^ -o $@
+
 # AddressSanitizer + UBSan 构建并运行单测。
 # 只覆盖内存与未定义行为，不替代功能用例。
 sanitize:
@@ -104,7 +111,8 @@ STACK_SRC := src/can/can_driver.c src/can/can_driver_socketcan.c \
              src/uds/dtc.c src/util/crc32.c
 
 node: src/app/bms_node.c src/app/bms_persist.c \
-      src/app/bms_sched.c src/app/bms_freertos_hooks.c $(KERNEL) \
+      src/app/bms_sched.c src/app/bms_freertos_hooks.c \
+      src/app/bms_reset.c src/app/bms_watchdog.c src/app/bms_event.c $(KERNEL) \
       src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_soh.c \
       src/bms/bms_protect.c src/bms/bms_dtc.c src/bms/bms_balance.c \
       src/bms/bms_contactor.c \

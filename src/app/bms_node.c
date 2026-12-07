@@ -29,12 +29,15 @@
 #include "bms_balance.h"
 #include "bms_contactor.h"
 #include "bms_dtc.h"
+#include "bms_event.h"
 #include "bms_filter.h"
 #include "bms_persist.h"
 #include "bms_protect.h"
+#include "bms_reset.h"
 #include "bms_soc.h"
 #include "bms_soh.h"
 #include "bms_types.h"
+#include "bms_watchdog.h"
 
 #include "FreeRTOS.h"
 #include "semphr.h"
@@ -57,6 +60,15 @@
 #define TX_PERIOD_MS   100
 
 /* ---------- 全局运行状态（UDS 回调需要读取） ---------- */
+
+/*
+ * 可靠性三件套放在这里，不是放在 main 附近：DID 回调 read_reset_cause 与
+ * read_event_log 在文件前部，必须先见到声明。
+ */
+static bms_reset_cause_t g_reset_cause = BMS_RESET_POWER_ON;
+static bms_watchdog_t    g_wd;
+static bms_event_log_t   g_events;
+static uint32_t          g_wd_reported; /* 已上报过的超时任务集合 */
 
 static volatile int g_stop;
 
@@ -292,6 +304,47 @@ static bms_sample_t scene_sample(uint64_t elapsed_ms)
 }
 
 /* ---------- UDS DID 回调 ---------- */
+
+static int read_reset_cause(uint8_t *out, uint8_t *len)
+{
+    out[0] = (uint8_t)g_reset_cause;
+    *len = 1;
+    return 0;
+}
+
+/*
+ * 事件日志。DID 单条上限 32 字节，一条事件占 6 字节（type + arg + uptime32），
+ * 所以一次最多给最近 5 条：1 + 5×6 = 31。
+ * 第 0 字节是本次实际返回的条数，从旧到新排列。
+ */
+static int read_event_log(uint8_t *out, uint8_t *len)
+{
+    uint32_t n = bms_event_retained(&g_events);
+    uint32_t first = (n > 5) ? (n - 5) : 0;
+    uint32_t i;
+    uint16_t off = 0;
+    uint8_t shown = 0;
+
+    for (i = first; i < n; i++)
+    {
+        bms_event_t e;
+
+        if (!bms_event_at(&g_events, i, &e))
+            break;
+
+        out[off++] = (uint8_t)e.type;
+        out[off++] = e.arg;
+        out[off++] = (uint8_t)(e.at_ms >> 24);
+        out[off++] = (uint8_t)(e.at_ms >> 16);
+        out[off++] = (uint8_t)(e.at_ms >> 8);
+        out[off++] = (uint8_t)(e.at_ms & 0xFF);
+        shown++;
+    }
+
+    out[0] = shown;
+    *len = (uint8_t)off;
+    return 0;
+}
 
 static int read_cell_mv(uint8_t *out, uint8_t *len)
 {
@@ -710,6 +763,8 @@ static const uds_did_entry_t g_dids[] =
     {0x0113, 0, 0, read_contactor_state, 0, UDS_SESSION_DEFAULT, 0},
     {0x0114, 0, 0, read_contactor_faults, 0, UDS_SESSION_DEFAULT, 0},
     {0x0115, 0, 0, read_bus_mv,       0, UDS_SESSION_DEFAULT, 0},
+    {0x0301, 0, 0, read_reset_cause,  0, UDS_SESSION_DEFAULT, 0},
+    {0x0302, 0, 0, read_event_log,    0, UDS_SESSION_DEFAULT, 0},
     {0x0201, 0, 0, read_ov_threshold, write_ov_threshold,
      UDS_SESSION_EXTENDED, 1},
     {0x0202, 0, 0, 0, write_ship_command, UDS_SESSION_EXTENDED, 1},
@@ -1020,6 +1075,13 @@ void bms_app_sample(void)
     uint64_t now = now_ms();
     uint32_t dt;
 
+    /*
+     * 心跳打在入口而不是末尾：看门狗要发现的是「没被调度到」和「卡在函数里」。
+     * 放在末尾，提前 return 的分支会漏打；放在入口，只要任务被调用就算活着，
+     * 真卡死时下一轮进不来，心跳自然过期。
+     */
+    bms_watchdog_beat(&g_wd, BMS_WD_TASK_SAMPLE, (uint32_t)now);
+
     if (now - g_last_sample < BMS_SAMPLE_PERIOD_MS)
         return;
 
@@ -1151,6 +1213,18 @@ void bms_app_sample(void)
                g_prot.faults,
                bms_prot_relay(&g_prot) == BMS_RELAY_OPEN ? "OPEN" : "CLOSED");
         fflush(stdout);
+
+        /*
+         * 保护跳变进事件日志。只记低 8 位故障位：
+         * 高 8 位是保护类，低 8 位是告警类，跳变点看低 8 位就够定位。
+         */
+        if (g_prot.state == BMS_PROT_PROTECT)
+            bms_event_push(&g_events, BMS_EVT_PROTECT_ENTER,
+                           (uint8_t)(g_prot.faults & 0xFF), (uint32_t)(now - g_t0));
+        else if (g_last_state == (int)BMS_PROT_PROTECT)
+            bms_event_push(&g_events, BMS_EVT_PROTECT_EXIT,
+                           (uint8_t)(g_prot.faults & 0xFF), (uint32_t)(now - g_t0));
+
         g_last_state = g_prot.state;
     }
 
@@ -1176,6 +1250,8 @@ void bms_app_sample(void)
 void bms_app_comm(void)
 {
     uint64_t now = now_ms();
+
+    bms_watchdog_beat(&g_wd, BMS_WD_TASK_COMM, (uint32_t)now);
 
     if (now - g_last_tx >= TX_PERIOD_MS)
     {
@@ -1241,6 +1317,8 @@ void bms_app_maint(void)
     uint64_t now = now_ms();
     app_state_t st;
 
+    bms_watchdog_beat(&g_wd, BMS_WD_TASK_MAINT, (uint32_t)now);
+
     snap_get(&st);
 
     if (now - g_last_log >= 1000)
@@ -1291,6 +1369,41 @@ void bms_app_maint(void)
  * 单循环调度。保留它不是兼容旧代码，而是给 RTOS 版当对照：
  * 同一套业务，两种调度，输出应当一致。
  */
+/*
+ * 看门狗喂狗判定，两种调度共用。
+ *
+ * 主循环 / 监控任务在这里打卡，代表「调度器还在转」；其余三个任务
+ * 各自在自己的入口打卡。只有四个心跳都新鲜才允许喂狗。
+ */
+int bms_app_watchdog_feed(void)
+{
+    uint32_t now = (uint32_t)now_ms();
+    uint32_t mask;
+
+    bms_watchdog_beat(&g_wd, BMS_WD_TASK_LOOP, now);
+
+    if (bms_watchdog_check(&g_wd, now))
+        return 1;
+
+    /*
+     * 有任务超时。真实硬件上这里停止喂狗、等看门狗复位；
+     * PC 上没有 IWDG，记一条事件并打印，供测试与联调断言。
+     * 只在超时任务集合变化时记一次，否则每轮都记会把日志冲掉。
+     */
+    mask = bms_watchdog_trip_mask(&g_wd);
+    if (mask != g_wd_reported)
+    {
+        g_wd_reported = mask;
+        bms_event_push(&g_events, BMS_EVT_WDT_TRIP, (uint8_t)(mask & 0xFF),
+                       (uint32_t)(now_ms() - g_t0));
+        fprintf(stderr, "[bms] watchdog trip: mask=0x%02X, feeding stopped\n",
+                (unsigned)mask);
+        fflush(stderr);
+    }
+
+    return 0;
+}
+
 static void app_run_loop(void)
 {
     while (!g_stop)
@@ -1304,6 +1417,12 @@ static void app_run_loop(void)
         bms_app_sample();
         bms_app_comm();
         bms_app_maint();
+
+        /*
+         * 主循环这一圈的收尾：打卡并判定能不能喂狗。
+         * 真实硬件上返回值决定是否写 IWDG->KR，PC 上只记录。
+         */
+        (void)bms_app_watchdog_feed();
 
         /*
          * 2 ms 节拍：有帧时立即醒，没帧时让出 CPU。
@@ -1367,6 +1486,23 @@ int main(int argc, char **argv)
     memset(&sk, 0, sizeof(sk));
     snprintf(sk.ifname, sizeof(sk.ifname), "%s", ifname);
     sk.rx_filter_id = ID_REQUEST;
+    /*
+     * ---- 可靠性初始化 ----
+     *
+     * 复位原因必须最早读：越晚越容易漏掉「上电到读之间又复位一次」的情况。
+     * 事件日志也要早于第一次可能失败的操作，否则那次失败本身记不下来。
+     */
+    bms_event_init(&g_events);
+    g_reset_cause = bms_reset_cause_read();
+    bms_watchdog_init(&g_wd, 0, (uint32_t)now_ms());
+
+    /* 本次复位作为第一条事件，时间戳记 0：它发生在本进程启动之前 */
+    bms_event_push(&g_events, BMS_EVT_RESET, (uint8_t)g_reset_cause, 0);
+
+    printf("[bms] reset cause: %s (%d)\n", bms_reset_cause_name(g_reset_cause),
+           (int)g_reset_cause);
+    fflush(stdout);
+
     sk.fd = -1;
 
     if (can_driver_init(&can, can_socketcan_ops(), &sk, 500000) != CAN_OK)
