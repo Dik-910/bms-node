@@ -83,8 +83,12 @@ static void task_maint(void *arg)
  * 独立成任务，不塞进通信任务：通信任务自己卡住时，检查点跟着停，
  * 这个循环依赖会让看门狗永远不响。
  *
- * 优先级取 5，比采样高：喂狗不能被饿死，否则会把「饿死」误判成「卡死」。
- * 它只做几次整数比较，几十微秒就让出，不影响 10 ms 的采样节拍。
+ * 优先级取 4，与采样任务相同：喂狗不能被饿死，否则会把「饿死」误判成「卡死」。
+ * 它只做几次整数比较，几十微秒就让出，与采样轮转不会影响 10 ms 节拍。
+ *
+ * 上限是 configMAX_PRIORITIES - 1 = 4。给 5 会在 xTaskCreate 里触发
+ * configASSERT(uxPriority < configMAX_PRIORITIES) —— 本地没有 vcan 时
+ * 节点在打开接口那一步就退出，根本走不到建任务，只有 CI 能发现。
  */
 static void task_watchdog(void *arg)
 {
@@ -111,7 +115,7 @@ int bms_sched_run(void)
     if (xTaskCreate(task_maint, "maint", 1024, 0, 2, 0) != pdPASS)
         return -1;
 
-    if (xTaskCreate(task_watchdog, "wdog", 512, 0, 5, 0) != pdPASS)
+    if (xTaskCreate(task_watchdog, "wdog", 512, 0, 4, 0) != pdPASS)
         return -1;
 
     /* 正常情况不会返回：任务里调 vTaskEndScheduler 之后才回到这里 */

@@ -8,13 +8,19 @@ void bms_watchdog_default_timeouts(uint32_t out[BMS_WD_TASK_COUNT])
         return;
 
     /*
-     * 留 2 到 3 倍余量。留太少会误判（主循环偶尔被一次刷写阻塞几十毫秒），
-     * 留太多则失去意义（真的卡死了也要等半天才复位）。
+     * 超时值必须大于「任务单次最长阻塞」，否则正常干活也会被判成卡死。
+     *
+     * 最紧的是通信任务：一次多帧响应要按 500 us 一步推完，最多 50 步 ≈ 25 ms，
+     * 所以它的阈值不能低于这个数。采样慢在 SOH 容量学习，维护慢在落盘。
+     *
+     * 这里的值是 PC 与联调环境用的宽松档。真实 MCU 上没有 POSIX 移植的
+     * 调度抖动，可以按各任务周期的 2 到 3 倍收紧：采样 30 / 通信 50 /
+     * 维护 600 / 主循环 20。
      */
-    out[BMS_WD_TASK_SAMPLE] = 30; /* 周期 10 ms */
-    out[BMS_WD_TASK_COMM] = 6;    /* 周期 2 ms */
-    out[BMS_WD_TASK_MAINT] = 600; /* 周期 200 ms */
-    out[BMS_WD_TASK_LOOP] = 60;   /* 主循环 2 ms，但要容纳单轮的长处理 */
+    out[BMS_WD_TASK_SAMPLE] = 100; /* 周期 10 ms */
+    out[BMS_WD_TASK_COMM] = 50;    /* 单次最长阻塞约 25 ms */
+    out[BMS_WD_TASK_MAINT] = 2000; /* 周期 200 ms，含落盘 */
+    out[BMS_WD_TASK_LOOP] = 200;   /* 单循环一轮含三个任务 */
 }
 
 void bms_watchdog_init(bms_watchdog_t *wd, const uint32_t timeouts[BMS_WD_TASK_COUNT],
