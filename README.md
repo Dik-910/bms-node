@@ -726,7 +726,7 @@ PC 上没有 IWDG，不健康时只记事件并打印 `watchdog trip: mask=0x..`
 
 ```bash
 make                # 编译 node 与全部测试
-make test           # 487 项断言
+make test           # 558 项断言
 make sanitize       # ASan + UBSan 构建并运行测试
 make lint           # cppcheck 静态分析
 ./node --if vcan0   # 在 vcan0 上跑 30 秒完整生命周期
@@ -754,7 +754,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 业务层拿到的是 14 位量化后的值。该路径验证抽象层可以接入采样周期；
 芯片行为仍来自寄存器模型，不是真实硬件。默认使用 `scene`。
 
-`make test` 共 487 项：
+`make test` 共 558 项：
 
 | 套件 | 覆盖 |
 |---|---|
@@ -767,6 +767,7 @@ sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set u
 | `bms_balance_test` | 21 项：回差、相邻互斥、电流/温度门控、多节组合 |
 | `bms_contactor_test` | 77 项：预充时序、超时、粘连三路判据、合闸失败、放电宽限、闩锁与清除 |
 | `bms_soh_test` | 39 项：吞吐量与等效循环、容量学习、无锚点时学不到、离谱值拒绝、跨度不足忽略、平滑 |
+| `afe_i2cdev_test` | 26 项：读事务两个 msg、写事务一个 msg、地址与长度、裸读与空 fd 被拒、ioctl 失败上抛、经假 ioctl 走完全栈 |
 
 ## 演示输出
 
@@ -806,7 +807,7 @@ FET 由接触器状态驱动，低温禁充只关充电管。
 
 ```
 src/bms/          业务层：滤波、SOC、SOH、保护、故障码映射、类型
-src/afe/          采样层：AFE 接口、BQ769x0 驱动、寄存器模型
+src/afe/          采样层：AFE 接口、BQ769x0 驱动、寄存器模型、i2c-dev 传输层
 src/app/          bms_node.c 业务与入口、bms_sched.c 任务划分、bms_persist 跨复位状态
 src/can/          协议栈（来自 can-node）+ DBC 生成的编解码
 src/net/          ISO-TP（同上）

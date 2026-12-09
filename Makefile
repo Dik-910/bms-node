@@ -28,6 +28,7 @@ DEFS    := -D_GNU_SOURCE=
 all: node test
 
 BMS_TESTS := test/bms_filter_test test/bms_soc_test test/bms_protect_test \
+             test/afe_i2cdev_test \
              test/bms_dtc_test test/afe_test test/bms_persist_test \
              test/bms_soh_test test/bms_balance_test test/bms_contactor_test \
              test/bms_reliability_test
@@ -52,6 +53,11 @@ test/bms_dtc_test: test/bms_dtc_test.c src/bms/bms_dtc.c src/uds/dtc.c
 
 # AFE 测试把驱动和模型编在一起：驱动跑真代码，模型替掉物理总线
 test/afe_test: test/afe_test.c src/afe/afe_bq769.c src/afe/afe_sim.c
+	$(CC) $(CFLAGS) $(INC) $^ -o $@
+
+# i2c-dev 传输层：Base64 假 ioctl 注入，再用同一份代码跑一遍全栈
+test/afe_i2cdev_test: test/afe_i2cdev_test.c src/afe/afe_i2cdev.c \
+                      src/afe/afe_bq769.c src/afe/afe_sim.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
 
 # 持久化测试要用真的参数区实现（文件模拟 Flash）和真故障存储器
@@ -116,7 +122,7 @@ node: src/app/bms_node.c src/app/bms_persist.c \
       src/bms/bms_filter.c src/bms/bms_soc.c src/bms/bms_soh.c \
       src/bms/bms_protect.c src/bms/bms_dtc.c src/bms/bms_balance.c \
       src/bms/bms_contactor.c \
-      src/afe/afe_bq769.c src/afe/afe_sim.c \
+      src/afe/afe_bq769.c src/afe/afe_sim.c src/afe/afe_i2cdev.c \
       src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) $^ -o $@ -lpthread
 

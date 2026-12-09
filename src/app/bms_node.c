@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "afe_bq769.h"
+#include "afe_i2cdev.h"
 #include "afe_sim.h"
 #include "bms_afe.h"
 #include "bms_app.h"
@@ -126,10 +127,21 @@ static void snap_get(app_state_t *out);
 static app_state_t       g_snap;
 static SemaphoreHandle_t g_snap_lock;
 
+/*
+ * 采样源。三种：
+ *   SRC_SCENE  纯场景值，不碰 AFE（默认）
+ *   SRC_SIM    afe_sim 寄存器模型，驱动跑真代码
+ *   SRC_I2CDEV 真实 i2c-dev，驱动对着物理器件 —— 板子到了用这个
+ */
+#define SRC_SCENE   0
+#define SRC_SIM     1
+#define SRC_I2CDEV  2
+
 typedef struct
 {
     int             afe_mode;
     afe_sim_t       sim;
+    afe_i2cdev_t    i2cdev;
     bms_afe_board_t board;
     afe_bq769_t     drv;
     bms_afe_t       afe;
@@ -913,13 +925,34 @@ int bms_app_stopping(void)
  * 它仍然不是真实硬件：芯片行为来自 afe_sim，不是 I2C 上的实物。
  */
 
-static int source_init(source_t *src, int afe_mode)
+static int source_init(source_t *src, int afe_mode, const char *i2c_path,
+                       uint8_t i2c_addr)
 {
     memset(src, 0, sizeof(*src));
     src->afe_mode = afe_mode;
+    src->i2cdev.fd = -1;
 
     if (!afe_mode)
         return 0;
+
+    /*
+     * 真实器件：只换传输层与板级钩子，驱动与业务层代码一行不改。
+     * 没接 WKUP 引脚时不能调 set_board —— 否则 init 会去拉一个不存在的引脚。
+     */
+    if (afe_mode == SRC_I2CDEV)
+    {
+        if (afe_i2cdev_open(&src->i2cdev, i2c_path, i2c_addr) != 0)
+            return -1;
+
+        if (afe_bq769_bind(&src->drv, afe_i2cdev_i2c(), &src->i2cdev,
+                           BMS_DEFAULT_CELLS) != BMS_AFE_OK)
+            return -1;
+
+        if (afe_bq769_set_temps(&src->drv, 3) != BMS_AFE_OK)
+            return -1;
+
+        return bms_afe_init(&src->afe, afe_bq769_ops(), &src->drv);
+    }
 
     afe_sim_init(&src->sim, BMS_DEFAULT_CELLS);
 
@@ -956,7 +989,7 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
         int per = (int)(s.pack_mv / BMS_DEFAULT_CELLS);
         int i;
 
-        for (i = 0; i < BMS_DEFAULT_CELLS; i++)
+        for (i = 0; i < BMS_DEFAULT_CELLS && src->afe_mode == SRC_SIM; i++)
         {
             /*
              * ±2 mV 的固有偏差，外加第 4 节一个 42 mV 的偏差。
@@ -975,16 +1008,22 @@ static bms_sample_t source_sample(source_t *src, uint64_t elapsed_ms)
             afe_sim_set_cell(&src->sim, (uint8_t)i, (uint16_t)mv);
         }
 
-        afe_sim_set_current(&src->sim, s.current_ma);
+        if (src->afe_mode == SRC_SIM)
+            afe_sim_set_current(&src->sim, s.current_ma);
 
         /*
          * 三路温感。TS1 跟随场景温度，另外两路给 ±0.3℃ 的微小偏差，
          * 这样日志里能看到 tmin 与 dt 不是 0，同时不触发 10℃ 的温差告警。
          * 真实板子上这三路来自不同位置的 NTC。
          */
-        afe_sim_set_ts_mv(&src->sim, 0, afe_bq769_temp_to_mv(s.temp_dc));
-        afe_sim_set_ts_mv(&src->sim, 1, afe_bq769_temp_to_mv((int16_t)(s.temp_dc + 3)));
-        afe_sim_set_ts_mv(&src->sim, 2, afe_bq769_temp_to_mv((int16_t)(s.temp_dc - 3)));
+        if (src->afe_mode == SRC_SIM)
+        {
+            afe_sim_set_ts_mv(&src->sim, 0, afe_bq769_temp_to_mv(s.temp_dc));
+            afe_sim_set_ts_mv(&src->sim, 1,
+                              afe_bq769_temp_to_mv((int16_t)(s.temp_dc + 3)));
+            afe_sim_set_ts_mv(&src->sim, 2,
+                              afe_bq769_temp_to_mv((int16_t)(s.temp_dc - 3)));
+        }
 
         if (bms_afe_read(&src->afe, &a) != BMS_AFE_OK)
             return s;      /* 读失败退回场景值，不让主循环卡住 */
@@ -1459,7 +1498,9 @@ int main(int argc, char **argv)
     const char *nvm_path = "bms_params.bin";
     int seconds = 30;
     int reset_nvm = 0;
-    int afe_mode = 0;
+    int afe_mode = SRC_SCENE;
+    const char *i2c_path = "/dev/i2c-1";
+    uint8_t i2c_addr = 0x08;
     int ship_on_exit = 0;
     const char *contactor_fault = 0;
     int use_rtos = 1;
@@ -1475,7 +1516,20 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--reset-nvm") == 0)
             reset_nvm = 1;
         else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc)
-            afe_mode = (strcmp(argv[++i], "afe") == 0);
+        {
+            const char *mode = argv[++i];
+
+            if (strcmp(mode, "i2cdev") == 0)
+                afe_mode = SRC_I2CDEV;
+            else if (strcmp(mode, "afe") == 0)
+                afe_mode = SRC_SIM;
+            else
+                afe_mode = SRC_SCENE;
+        }
+        else if (strcmp(argv[i], "--i2c") == 0 && i + 1 < argc)
+            i2c_path = argv[++i];
+        else if (strcmp(argv[i], "--addr") == 0 && i + 1 < argc)
+            i2c_addr = (uint8_t)strtoul(argv[++i], 0, 0);
         else if (strcmp(argv[i], "--ship-on-exit") == 0)
             ship_on_exit = 1;
         else if (strcmp(argv[i], "--contactor-fault") == 0 && i + 1 < argc)
@@ -1590,11 +1644,25 @@ int main(int argc, char **argv)
     }
 
     /* ---- 采样源 ---- */
-    if (source_init(&g_src, afe_mode) != 0)
+    if (source_init(&g_src, afe_mode, i2c_path, i2c_addr) != 0)
     {
-        printf("[bms] afe init failed, falling back to scene\n");
+        if (afe_mode == SRC_I2CDEV)
+        {
+            printf("[bms] i2c open/init failed on %s addr 0x%02X, "
+                   "falling back to scene\n", i2c_path, (unsigned)i2c_addr);
+        }
+        else
+        {
+            printf("[bms] afe init failed, falling back to scene\n");
+        }
+
         g_src.afe_mode = 0;
         afe_mode = 0;
+    }
+    else if (afe_mode == SRC_I2CDEV)
+    {
+        printf("[bms] source: %s addr 0x%02X, %u cells\n",
+               i2c_path, (unsigned)i2c_addr, (unsigned)g_src.drv.cells);
     }
     else if (afe_mode)
     {
