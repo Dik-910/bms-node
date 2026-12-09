@@ -80,8 +80,17 @@ static int pack(bms_persist_t *p, uint8_t *buf, uint16_t size)
 {
     uint32_t pos = 0;
     int dtc_len;
+    bms_soc_state_t st;
 
     if (size < (uint16_t)(1u + 2u + SOC_WIRE_SIZE + 2u + PARAM_WIRE_SIZE + 2u))
+        return -1;
+
+    /*
+     * 经 bms_soc_export 取快照，不直接摸 soc 的字段。
+     * 「哪几个量要落盘」由 SOC 模块决定，持久化只负责排字节；
+     * 新增一个落盘量时改一处，而不是两处。
+     */
+    if (bms_soc_export(p->soc, &st) != 0)
         return -1;
 
     buf[pos++] = (uint8_t)BMS_PERSIST_VERSION;
@@ -89,13 +98,13 @@ static int pack(bms_persist_t *p, uint8_t *buf, uint16_t size)
     put_u16(&buf[pos], (uint16_t)SOC_WIRE_SIZE);
     pos += 2;
 
-    put_u32(&buf[pos], (uint32_t)p->soc->soc0_permille);
+    put_u32(&buf[pos], (uint32_t)st.soc0_permille);
     pos += 4;
-    put_u64(&buf[pos], (uint64_t)p->soc->charge_ma_ms);
+    put_u64(&buf[pos], (uint64_t)st.charge_ma_ms);
     pos += 8;
-    put_u32(&buf[pos], p->soc->corrections);
+    put_u32(&buf[pos], st.corrections);
     pos += 4;
-    put_u32(&buf[pos], p->soc->q_mah);
+    put_u32(&buf[pos], st.q_mah);
     pos += 4;
 
     put_u16(&buf[pos], (uint16_t)PARAM_WIRE_SIZE);

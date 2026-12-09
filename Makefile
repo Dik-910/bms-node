@@ -23,7 +23,7 @@ INC     := -I. -Isrc/bms -Isrc/afe -Isrc/can -Isrc/can/generated \
 # 带值的 -D 会触发 "redefined" 警告，在 -Werror 下直接失败。
 DEFS    := -D_GNU_SOURCE=
 
-.PHONY: all test clean sanitize lint
+.PHONY: coverage all test clean sanitize lint
 
 all: node test
 
@@ -119,3 +119,10 @@ node: src/app/bms_node.c src/app/bms_persist.c \
       src/afe/afe_bq769.c src/afe/afe_sim.c \
       src/nvm/nvm_store.c src/nvm/nvm_file.c $(STACK_SRC)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) $^ -o $@ -lpthread
+
+# 覆盖率：重建带 --coverage，跑完用例按源码行求并集（见 tools/coverage.py）
+coverage:
+	@$(MAKE) clean >/dev/null
+	@/usr/bin/python3 -c "import glob, os; [os.remove(p) for p in glob.glob('test/*.gcda') + glob.glob('test/*.gcno')]"
+	@$(MAKE) test CFLAGS="$(CFLAGS) --coverage" >/dev/null
+	@/usr/bin/python3 tools/coverage.py

@@ -9,3 +9,7 @@
 # 参数区文件（运行期生成，不是源码）
 *.bin
 /test/.persist.bin
+
+*.gcda
+*.gcno
+*.gcov
